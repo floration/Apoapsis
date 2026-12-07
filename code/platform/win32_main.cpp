@@ -15,6 +15,7 @@
 #include "core/core_cfg.cpp"
 #include "core/core_log.cpp"
 #include "core/core_test.cpp"
+#include "core/core_json.cpp"
 #include "platform/win32_files.cpp"
 #include "platform/win32_platform.cpp"
 #include "render/debug_draw.cpp"
@@ -325,6 +326,38 @@ static bool api_write_file(const char* name, const void* const* parts, const u64
     return ok;
 }
 
+// Baked assets under <root>\assets\ (read-only). Subfolders allowed, ".." and drive letters not.
+static wchar_t g_asset_dir[MAX_PATH];
+static Renderer* g_renderer;
+
+static u64 api_read_asset(const char* path, void* dst, u64 capacity) {
+    if (!path || !path[0] || strlen(path) > 120 || strstr(path, "..") || strchr(path, ':')) return 0;
+    wchar_t full[MAX_PATH];
+    wsprintfW(full, L"%s\\%S", g_asset_dir, path);
+    for (wchar_t* c = full; *c; ++c)
+        if (*c == L'/') *c = L'\\';
+    HANDLE h = CreateFileW(full, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER size;
+    u64 total = 0;
+    if (GetFileSizeEx(h, &size) && (u64)size.QuadPart <= capacity) {
+        bool ok = true;
+        while (ok && total < (u64)size.QuadPart) {
+            u64 left = (u64)size.QuadPart - total;
+            DWORD chunk = left > 0x40000000ull ? 0x40000000u : (DWORD)left, got = 0;
+            ok = ReadFile(h, (u8*)dst + total, chunk, &got, nullptr) && got > 0;
+            total += got;
+        }
+        if (!ok) total = 0;
+    }
+    CloseHandle(h);
+    return total;
+}
+
+static u32 api_create_mesh(const char* key, const f32* vertices, u32 vertex_count, const u32* indices, u32 index_count) {
+    return g_renderer ? renderer_create_mesh(g_renderer, key, vertices, vertex_count, indices, index_count) : MESH_INVALID;
+}
+
 static u64 api_read_file(const char* name, void* dst, u64 capacity) {
     wchar_t path[MAX_PATH];
     if (!replay_path(name, path)) return 0;
@@ -630,6 +663,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     engine.draw_text = api_draw_text;
     engine.write_file = api_write_file;
     engine.read_file = api_read_file;
+    engine.read_asset = api_read_asset;
+    engine.create_mesh = api_create_mesh;
+    wsprintfW(g_asset_dir, L"%s\\assets", paths.root);
+    g_renderer = renderer;
     wsprintfW(g_replay_dir, L"%s\\replays", paths.root);
 
     GameModule game;

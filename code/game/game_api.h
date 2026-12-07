@@ -10,7 +10,7 @@
 #include "core/core_math.h"
 #include "core/core_types.h"
 
-#define GAME_API_VERSION 8u
+#define GAME_API_VERSION 9u
 
 // ---------------------------------------------------------------------------------------------
 // Input, sampled once per fixed tick.
@@ -71,7 +71,9 @@ enum MeshId : u32 {
 };
 
 struct DrawMesh {
-    u32 mesh;
+    u32 mesh;         // MeshId, or an id from EngineApi::create_mesh
+    u32 first_index;  // with index_count: a range of the mesh's indices (0, 0 = all of it)
+    u32 index_count;
     mat4 model;
     vec4 color;  // linear RGB; a = strength of the world-space checker pattern (0 = plain)
 };
@@ -173,7 +175,18 @@ struct EngineApi {
     // bytes read into dst, or 0 if the file is missing or larger than `capacity`.
     bool (*write_file)(const char* name, const void* const* parts, const u64* sizes, u32 part_count);
     u64 (*read_file)(const char* name, void* dst, u64 capacity);
+
+    // Baked assets under <root>\assets\ (path like "levels/orbit.pak"; no ".."). Returns the bytes
+    // read into dst, or 0 if missing or larger than capacity.
+    u64 (*read_asset)(const char* path, void* dst, u64 capacity);
+    // Uploads a static mesh (6 floats per vertex: position, normal; u32 triangle indices) and returns
+    // its id for DrawMesh::mesh, or MESH_INVALID. Calling again with the same key replaces it.
+    u32 (*create_mesh)(const char* key, const f32* vertices, u32 vertex_count, const u32* indices, u32 index_count);
 };
+
+#define MESH_INVALID 0xFFFFFFFFu
+#define MESH_DYNAMIC_BASE 64u
+#define MESH_DYNAMIC_MAX 16u
 
 // ---------------------------------------------------------------------------------------------
 // Memory the exe hands to the game. Zeroed on first allocation.

@@ -9,6 +9,7 @@ rem   shaders  SPIR-V only: safe while the game runs, it hot reloads
 rem   exe      apoapsis.exe, then the headless tests
 rem   test     run the headless tests of the existing build
 rem   package  release build copied to dist\Apoapsis (the weekly build)
+rem   assets   bake.exe, then bake assets_src\levels\*.glb into assets\levels\*.pak
 
 setlocal EnableExtensions EnableDelayedExpansion
 set "ROOT=%~dp0"
@@ -24,6 +25,7 @@ for %%A in (%*) do (
     if /I "%%A"=="exe" set "TARGET=exe"
     if /I "%%A"=="test" set "TARGET=test"
     if /I "%%A"=="package" set "TARGET=package"
+    if /I "%%A"=="assets" set "TARGET=assets"
 )
 if /I "%TARGET%"=="package" set "CONFIG=release"
 
@@ -68,6 +70,7 @@ set GLSLFLAGS=-O
 echo [build] %CONFIG% %TARGET%  (Vulkan SDK %VULKAN_SDK%)
 if /I "%TARGET%"=="test" goto test
 if /I "%TARGET%"=="exe" goto exe
+if /I "%TARGET%"=="assets" goto assets
 
 rem ---- Shaders --------------------------------------------------------------------------
 :shaders
@@ -99,6 +102,15 @@ if not "%ERR%"=="0" goto failed
 echo [build] game.dll ok
 if /I "%TARGET%"=="game" goto done
 
+rem ---- Asset baker and levels (glTF from Blender -> .pak) -------------------------------------
+:assets
+cl %CFLAGS% "%ROOT%\code\tools\baker_main.cpp" /Fe"%OUT%\bake.exe" /Fo"%OUT%\bake.obj" /Fd"%OUT%\bake_cl.pdb" /link %LFLAGS% /SUBSYSTEM:CONSOLE /PDB:"%OUT%\bake.pdb" user32.lib
+if errorlevel 1 goto failed
+if not exist "%ROOT%\assets\levels" mkdir "%ROOT%\assets\levels"
+"%OUT%\bake.exe" "%ROOT%\assets_src\levels" "%ROOT%\assets\levels"
+if errorlevel 1 echo [build] WARNING: the baker reported problems, see above
+if /I "%TARGET%"=="assets" goto done
+
 rem ---- apoapsis.exe ----------------------------------------------------------------------
 :exe
 cl %CFLAGS% "%ROOT%\code\platform\win32_main.cpp" /Fe"%OUT%\apoapsis.exe" /Fo"%OUT%\apoapsis.obj" /Fd"%OUT%\apoapsis_cl.pdb" /link %LFLAGS% /SUBSYSTEM:WINDOWS /PDB:"%OUT%\apoapsis.pdb" user32.lib gdi32.lib winmm.lib advapi32.lib dbghelp.lib xaudio2.lib ole32.lib avrt.lib "%VULKAN_SDK%\Lib\vulkan-1.lib"
@@ -129,6 +141,8 @@ copy /y "%OUT%\apoapsis.exe" "%DIST%\" >nul
 copy /y "%OUT%\game.dll" "%DIST%\" >nul
 copy /y "%OUT%\shaders\*.spv" "%DIST%\shaders\" >nul
 copy /y "%ROOT%\tuning\*.cfg" "%DIST%\tuning\" >nul
+mkdir "%DIST%\assets\levels"
+copy /y "%ROOT%\assets\levels\*.pak" "%DIST%\assets\levels\" >nul
 copy /y "%ROOT%\README.md" "%DIST%\" >nul
 echo [build] packaged to %DIST%
 goto done

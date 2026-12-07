@@ -951,6 +951,68 @@ static bool create_torus(Renderer* r) {
            upload_to_buffer(&r->uploader, m->indices.buffer, 0, g_torus_indices, isize);
 }
 
+u32 renderer_create_mesh(Renderer* r, const char* key, const f32* vertices, u32 vertex_count, const u32* indices,
+                         u32 index_count) {
+    if (!vertex_count || !index_count) return MESH_INVALID;
+    u32 slot = MESH_DYNAMIC_MAX;
+    for (u32 i = 0; i < MESH_DYNAMIC_MAX && slot == MESH_DYNAMIC_MAX; ++i)
+        if (r->dyn_meshes[i].key[0] && strcmp(r->dyn_meshes[i].key, key) == 0) slot = i;
+    for (u32 i = 0; i < MESH_DYNAMIC_MAX && slot == MESH_DYNAMIC_MAX; ++i)
+        if (!r->dyn_meshes[i].key[0]) slot = i;
+    if (slot == MESH_DYNAMIC_MAX) {
+        LOGE("create_mesh: no free mesh slot for %s", key);
+        return MESH_INVALID;
+    }
+    MeshGpu* m = &r->dyn_meshes[slot];
+    if (m->vertices.buffer) {  // replacing (a hot reload): make sure no frame still uses the old one
+        vkDeviceWaitIdle(r->device);
+        gpu_destroy_buffer(&r->mem, &m->vertices);
+        gpu_destroy_buffer(&r->mem, &m->indices);
+    }
+    memset(m, 0, sizeof(*m));
+    u64 vsize = (u64)vertex_count * 6 * sizeof(f32), isize = (u64)index_count * sizeof(u32);
+    if (!gpu_create_buffer(&r->mem, vsize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &m->vertices) ||
+        !gpu_create_buffer(&r->mem, isize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &m->indices) ||
+        !upload_to_buffer(&r->uploader, m->vertices.buffer, 0, vertices, vsize) ||
+        !upload_to_buffer(&r->uploader, m->indices.buffer, 0, indices, isize)) {
+        LOGE("create_mesh: could not create or upload %s (%u vertices, %u indices)", key, vertex_count, index_count);
+        gpu_destroy_buffer(&r->mem, &m->vertices);
+        gpu_destroy_buffer(&r->mem, &m->indices);
+        memset(m, 0, sizeof(*m));
+        return MESH_INVALID;
+    }
+    m->index_count = index_count;
+    m->index_type = VK_INDEX_TYPE_UINT32;
+    snprintf(m->key, sizeof(m->key), "%s", key);
+    LOGI("mesh %s: %u vertices, %u triangles (id %u)", key, vertex_count, index_count / 3, MESH_DYNAMIC_BASE + slot);
+    return MESH_DYNAMIC_BASE + slot;
+}
+
+// The GPU mesh for a DrawMesh, or null.
+static const MeshGpu* resolve_mesh(const Renderer* r, u32 id) {
+    if (id < MESH_COUNT && id != MESH_ATMOSPHERE) return r->meshes[id].vertices.buffer ? &r->meshes[id] : nullptr;
+    if (id >= MESH_DYNAMIC_BASE && id < MESH_DYNAMIC_BASE + MESH_DYNAMIC_MAX) {
+        const MeshGpu* m = &r->dyn_meshes[id - MESH_DYNAMIC_BASE];
+        return m->vertices.buffer ? m : nullptr;
+    }
+    return nullptr;
+}
+
+static void draw_mesh(VkCommandBuffer cmd, const Renderer* r, const MeshGpu* m, const DrawMesh* d) {
+    VkDeviceSize zero = 0;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &m->vertices.buffer, &zero);
+    vkCmdBindIndexBuffer(cmd, m->indices.buffer, 0, m->index_type);
+    MeshPush push = {d->model, d->color};
+    vkCmdPushConstants(cmd, r->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                       sizeof(push), &push);
+    u32 first = d->index_count ? d->first_index : 0;
+    u32 count = d->index_count ? d->index_count : m->index_count;
+    if (first + count > m->index_count) return;
+    vkCmdDrawIndexed(cmd, count, 1, first, 0, 0);
+}
+
 bool renderer_upload_font(Renderer* r, const FontAtlas* font) {
     if (!gpu_create_image(&r->mem, font->width, font->height, VK_FORMAT_R8_UNORM,
                           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SAMPLE_COUNT_1_BIT,
@@ -1026,6 +1088,10 @@ void renderer_shutdown(Renderer* r) {
         return;
     }
     vkDeviceWaitIdle(r->device);
+    for (u32 i = 0; i < MESH_DYNAMIC_MAX; ++i) {
+        gpu_destroy_buffer(&r->mem, &r->dyn_meshes[i].vertices);
+        gpu_destroy_buffer(&r->mem, &r->dyn_meshes[i].indices);
+    }
     for (u32 i = 0; i < MESH_COUNT; ++i) {
         gpu_destroy_buffer(&r->mem, &r->meshes[i].vertices);
         gpu_destroy_buffer(&r->mem, &r->meshes[i].indices);
@@ -1195,15 +1261,8 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->shadow_pipeline);
         for (u32 i = 0; i < frame->mesh_count && i < RENDER_MAX_MESHES; ++i) {
             const DrawMesh* d = &frame->meshes[i];
-            if (d->mesh >= MESH_COUNT || d->mesh == MESH_ATMOSPHERE) continue;
-            const MeshGpu* m = &r->meshes[d->mesh];
-            VkDeviceSize zero = 0;
-            vkCmdBindVertexBuffers(cmd, 0, 1, &m->vertices.buffer, &zero);
-            vkCmdBindIndexBuffer(cmd, m->indices.buffer, 0, VK_INDEX_TYPE_UINT16);
-            MeshPush push = {d->model, d->color};
-            vkCmdPushConstants(cmd, r->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                               sizeof(push), &push);
-            vkCmdDrawIndexed(cmd, m->index_count, 1, 0, 0, 0);
+            const MeshGpu* m = resolve_mesh(r, d->mesh);
+            if (m) draw_mesh(cmd, r, m, d);
         }
         vkCmdEndRendering(cmd);
         image_barrier(cmd, r->shadow_map.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
@@ -1266,15 +1325,8 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->mesh_pipeline);
     for (u32 i = 0; i < frame->mesh_count && i < RENDER_MAX_MESHES; ++i) {
         const DrawMesh* d = &frame->meshes[i];
-        if (d->mesh >= MESH_COUNT || d->mesh == MESH_ATMOSPHERE) continue;
-        const MeshGpu* m = &r->meshes[d->mesh];
-        VkDeviceSize zero = 0;
-        vkCmdBindVertexBuffers(cmd, 0, 1, &m->vertices.buffer, &zero);
-        vkCmdBindIndexBuffer(cmd, m->indices.buffer, 0, VK_INDEX_TYPE_UINT16);
-        MeshPush push = {d->model, d->color};
-        vkCmdPushConstants(cmd, r->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                           sizeof(push), &push);
-        vkCmdDrawIndexed(cmd, m->index_count, 1, 0, 0, 0);
+        const MeshGpu* m = resolve_mesh(r, d->mesh);
+        if (m) draw_mesh(cmd, r, m, d);
     }
 
     // Sky behind everything, then atmosphere shells added over planets and sky.

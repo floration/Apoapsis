@@ -8,6 +8,7 @@
 // 12 triangles. Rebuilt on every game.dll load, so editing this file and running
 // `build.bat debug game` hot reloads the map.
 
+#include "core/pak.h"
 #include "game/player_move.h"
 
 enum MapKind : u32 {
@@ -31,6 +32,7 @@ struct MapBox {
 enum MapId : u32 {
     MAP_FLAT = 0,     // M1: flat ground, one uniform gravity
     MAP_PLANETS,      // M2: planetoids with gravity fields
+    MAP_ORBIT,        // M4: the Blender level assets/levels/orbit.pak
     MAP_COUNT,
 };
 
@@ -42,6 +44,10 @@ struct TestMap {
     bool has_gravity;      // false: uniform default gravity along -Y
     GravityWorld gravity;
     KinSet kin;  // moving platforms
+    // Baked levels (M4): one GPU mesh, drawn per submesh (one per Blender material/primitive).
+    u32 level_mesh;  // MESH_INVALID when the map is built in code
+    u32 submesh_count;
+    PakSubmesh submeshes[128];
 };
 
 // Fills the map and the collision world.
@@ -50,5 +56,8 @@ void test_map_build(TestMap* map, CollWorld* world);
 void planet_map_build(TestMap* map, CollWorld* world);
 void map_build(u32 id, TestMap* map, CollWorld* world);
 const char* map_name(u32 id);
+// Builds a map from a baked level (.pak bytes). Fills the collision world, gravity, spawn and
+// submeshes; the caller uploads the render mesh. Returns false (and why) if the data is unusable.
+bool level_build(const u8* pak, u64 size, TestMap* map, CollWorld* world, char* why, u32 why_cap);
 // The draw colour of a box under the current tuning (steps and ramps show their pass/fail).
 vec4 test_map_color(const MapBox* b, const MoveTuning* m);

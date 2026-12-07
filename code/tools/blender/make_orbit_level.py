@@ -1,0 +1,109 @@
+# Builds the M4 test level "orbit" in Blender and exports it as assets_src/levels/orbit.glb.
+# It doubles as an example of how levels are authored:
+#   - meshes are level geometry (collision too, unless the object has apo_collide = 0);
+#     the material's Base Color is the colour, the material property apo_checker the checker;
+#   - empties with custom properties are gameplay data:
+#       apo_spawn = 1                      the player start (faces the empty's -Y in Blender)
+#       apo_gravity = "point" | "inverted" | "planar" | "line" | "ring" | "box" | "directional"
+#         apo_radius, apo_strength, apo_priority, apo_blend, apo_length
+#         the empty's scale is the half size of planar / directional / box fields
+#
+# Run headless (build.bat does not need it; the .glb is committed):
+#   blender -b --factory-startup --python code/tools/blender/make_orbit_level.py -- assets_src/levels/orbit.glb
+#
+# Blender is Z-up; the game is Y-up. The glTF exporter converts: Blender (x, y, z) is game (x, z, -y).
+
+import math
+import sys
+
+import bpy
+from mathutils import Vector
+
+out_path = sys.argv[sys.argv.index("--") + 1]
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+
+
+def material(name, rgb, checker=0.6):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    bsdf = m.node_tree.nodes.get("Principled BSDF")
+    bsdf.inputs["Base Color"].default_value = (rgb[0], rgb[1], rgb[2], 1.0)
+    m["apo_checker"] = checker
+    return m
+
+
+def finish(obj, mat, smooth=False):
+    obj.data.materials.append(mat)
+    if smooth:
+        for poly in obj.data.polygons:
+            poly.use_smooth = True
+    return obj
+
+
+def empty(name, location, scale=(1, 1, 1), **props):
+    e = bpy.data.objects.new(name, None)
+    e.location = location
+    e.scale = scale
+    for k, v in props.items():
+        e[k] = v
+    scene.collection.objects.link(e)
+    return e
+
+
+grey = material("Platform", (0.36, 0.38, 0.42), 1.0)
+green = material("Verdant", (0.35, 0.7, 0.4))
+blue = material("Ember", (0.35, 0.55, 0.9))
+orange = material("Block", (0.95, 0.6, 0.25), 0.8)
+purple = material("Pillar", (0.6, 0.45, 0.9), 0.8)
+pink = material("Ring", (0.85, 0.45, 0.7))
+crate = material("Crate", (0.75, 0.62, 0.42), 0.4)
+
+# Start platform with ordinary gravity (priority 1 beats the planets near it).
+bpy.ops.mesh.primitive_cube_add(size=2, location=(0, 0, -0.5))
+p = bpy.context.object
+p.name = "StartPlatform"
+p.scale = (6, 6, 0.5)
+finish(p, grey)
+empty("StartGravity", (0, 0, -5), (20, 12, 15), apo_gravity="planar", apo_strength=25.0, apo_priority=1, apo_blend=2.0)
+empty("Spawn", (0, -4, 0.02), apo_spawn=1)
+
+# Planet Verdant, ahead and below: run off the platform's far edge.
+bpy.ops.mesh.primitive_uv_sphere_add(segments=64, ring_count=32, radius=9, location=(0, 34, -8))
+finish(bpy.context.object, green, smooth=True).name = "Verdant"
+empty("VerdantGravity", (0, 34, -8), apo_gravity="point", apo_radius=24.0, apo_strength=25.0, apo_blend=4.0)
+# A few crates standing on Verdant (rotated to its surface).
+for i, (lat, lon) in enumerate([(60, 0), (40, 70), (20, 150), (-10, 220), (50, 290)]):
+    la, lo = math.radians(lat), math.radians(lon)
+    n = (math.cos(la) * math.cos(lo), math.cos(la) * math.sin(lo), math.sin(la))
+    r = 9 + 0.6
+    bpy.ops.mesh.primitive_cube_add(size=1.2, location=(n[0] * r, 34 + n[1] * r, -8 + n[2] * r))
+    c = bpy.context.object
+    c.name = f"Crate{i}"
+    c.rotation_mode = "QUATERNION"
+    c.rotation_quaternion = Vector((0, 0, 1)).rotation_difference(Vector(n))
+    finish(c, crate)
+
+# Planet Ember: small, so it pulls harder.
+bpy.ops.mesh.primitive_uv_sphere_add(segments=48, ring_count=24, radius=5, location=(24, 56, 4))
+finish(bpy.context.object, blue, smooth=True).name = "Ember"
+empty("EmberGravity", (24, 56, 4), apo_gravity="point", apo_radius=15.0, apo_strength=32.0, apo_blend=4.0)
+
+# Cube planetoid with rounded-box gravity: every face is "down".
+bpy.ops.mesh.primitive_cube_add(size=10, location=(-28, 60, -2))
+finish(bpy.context.object, orange).name = "Block"
+empty("BlockGravity", (-28, 60, -2), (5, 5, 5), apo_gravity="box", apo_radius=12.0, apo_strength=28.0, apo_blend=4.0)
+
+# A pillar with line gravity toward its axis.
+bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=1.5, depth=24, location=(26, 18, -4))
+finish(bpy.context.object, purple, smooth=True).name = "Pillar"
+empty("PillarGravity", (26, 18, -4), apo_gravity="line", apo_length=12.0, apo_radius=8.0, apo_strength=28.0, apo_blend=3.0)
+
+# A ring world (torus around Blender's Z, which is the game's Y).
+bpy.ops.mesh.primitive_torus_add(major_radius=12, minor_radius=3.6, major_segments=64, minor_segments=20, location=(-58, 100, 4))
+finish(bpy.context.object, pink, smooth=True).name = "Ring"
+empty("RingGravity", (-58, 100, 4), apo_gravity="ring", apo_length=12.0, apo_radius=13.0, apo_strength=28.0, apo_blend=3.0)
+
+bpy.ops.export_scene.gltf(filepath=out_path, export_format="GLB", export_extras=True, export_yup=True, export_apply=True)
+print("exported", out_path)

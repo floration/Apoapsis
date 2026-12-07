@@ -4,6 +4,7 @@
 
 #include "core/core_arena.h"
 #include "core/core_cfg.h"
+#include "core/core_json.h"
 #include "core/core_math.h"
 #include "core/core_test.h"
 
@@ -300,7 +301,35 @@ static void test_cfg_apply(TestContext* t) {
     TEST_CHECK(t, friction == 0.5f);
 }
 
+static void test_json(TestContext* t) {
+    static u8 mem[64 * 1024];
+    Arena a;
+    arena_init(&a, mem, sizeof(mem));
+    const char* text = "{\"asset\": {\"version\": \"2.0\"}, \"nodes\": [{\"name\": \"A\\u00e9\\n\", \"translation\": [1, -2.5, 3e2]},"
+                       " {\"mesh\": 0, \"extras\": {\"apo_spawn\": 1, \"on\": true, \"off\": false, \"nothing\": null}}], \"empty\": [], \"o\": {}}";
+    char err[128];
+    JsonValue* root = json_parse(&a, text, strlen(text), err, sizeof(err));
+    TEST_CHECK(t, root && root->type == JSON_OBJECT && root->count == 4);
+    TEST_CHECK(t, strcmp(json_string(json_get(json_get(root, "asset"), "version"), ""), "2.0") == 0);
+    const JsonValue* nodes = json_get(root, "nodes");
+    TEST_CHECK(t, nodes && nodes->count == 2);
+    const JsonValue* tr = json_get(json_at(nodes, 0), "translation");
+    TEST_NEAR(t, json_number(json_at(tr, 1), 0), -2.5, 1e-9);
+    TEST_NEAR(t, json_number(json_at(tr, 2), 0), 300.0, 1e-9);
+    TEST_CHECK(t, strcmp(json_string(json_get(json_at(nodes, 0), "name"), ""), "A\xc3\xa9\n") == 0);
+    const JsonValue* ex = json_get(json_at(nodes, 1), "extras");
+    TEST_CHECK(t, json_number(json_get(ex, "apo_spawn"), 0) == 1 && json_number(json_get(ex, "on"), 0) == 1);
+    TEST_CHECK(t, json_get(ex, "nothing") && json_get(ex, "nothing")->type == JSON_NULL);
+    TEST_CHECK(t, json_get(root, "empty")->count == 0 && json_get(root, "missing") == nullptr);
+    const char* bad[] = {"{\"a\": }", "[1, 2", "{\"a\" 1}", "tru", "\"open", "[1] x"};
+    for (u32 i = 0; i < ARRAY_COUNT(bad); ++i) {
+        arena_reset(&a);
+        TEST_CHECK(t, json_parse(&a, bad[i], strlen(bad[i]), err, sizeof(err)) == nullptr && err[0]);
+    }
+}
+
 static const TestCase g_core_tests[] = {
+    {"core.json", test_json},
     {"math.vec3_basics", test_vec3_basics},
     {"math.vec3_cross", test_vec3_cross},
     {"math.vec3_normalize", test_vec3_normalize},
