@@ -94,6 +94,11 @@ struct Renderer {
     GpuImage bloom[BLOOM_LEVELS];
     u32 bloom_count;
     VkPipeline bloom_down_pipeline, bloom_up_pipeline, composite_pipeline;
+    // GPU timestamps per pass (handoff: "GPU timestamps on every pass, shown in the perf HUD").
+    VkQueryPool ts_pool;
+    f64 ts_period_ns;
+    bool ts_written[MAX_FRAMES_IN_FLIGHT];
+    f64 gpu_ms[4];  // shadow, scene, post, total (smoothed)
     VkSampler shadow_sampler;
     wchar_t shader_dir[MAX_PATH];
     u64 shader_times[SHADER_COUNT];
