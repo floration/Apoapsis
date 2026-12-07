@@ -109,6 +109,8 @@ if errorlevel 1 goto failed
 if not exist "%ROOT%\assets\levels" mkdir "%ROOT%\assets\levels"
 "%OUT%\bake.exe" "%ROOT%\assets_src\levels" "%ROOT%\assets\levels"
 if errorlevel 1 echo [build] WARNING: the baker reported problems, see above
+cl %CFLAGS% "%ROOT%\code\tools\level_sim_main.cpp" /Fe"%OUT%\level_sim.exe" /Fo"%OUT%\level_sim.obj" /Fd"%OUT%\level_sim_cl.pdb" /link %LFLAGS% /SUBSYSTEM:CONSOLE /PDB:"%OUT%\level_sim.pdb" user32.lib
+if errorlevel 1 goto failed
 if /I "%TARGET%"=="assets" goto done
 
 rem ---- apoapsis.exe ----------------------------------------------------------------------

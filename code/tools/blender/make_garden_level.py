@@ -90,13 +90,14 @@ def flower(name, center, radius, lat, lon, mat):
     finish(bpy.context.object, name, mat, collide=False)
 
 
-def pad(name, center, radius, lat, lon, target, target_radius):
-    """A launch pad on a sphere, aimed between "up" and the target planet."""
+def pad(name, center, radius, lat, lon, target, speed, lift):
+    """A launch pad on a sphere, aimed at the target with `lift` times the surface normal added.
+    The speed must beat the home planet's field: v^2 > 2 * strength * (field radius - planet radius),
+    about 32 m/s for the Meadow (tuned in the first live session: weaker pads bounced the player
+    straight back onto the pad)."""
     p, n = surface(center, radius, lat, lon, 0.05)
     to = (Vector(target) - p).normalized()
-    launch = (to + n * 0.8).normalized()
-    gap = (Vector(target) - p).length - target_radius
-    speed = max(18.0, min(40.0, 0.72 * (gap + target_radius)))
+    launch = (to + n * lift).normalized()
     e = ent(name, "launchpad", p, apo_speed=round(speed, 1))
     orient(e, launch)
     bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=1.4, depth=0.3, location=p)
@@ -117,7 +118,8 @@ thorn = material("Thorn", (0.65, 0.18, 0.22), 0.2)
 pad_mat = material("Pad", (0.30, 0.80, 1.00), 0.2)
 petal_a = material("PetalA", (0.95, 0.85, 0.30), 0.0)
 petal_b = material("PetalB", (0.90, 0.45, 0.65), 0.0)
-stone = material("Stone", (0.40, 0.40, 0.42), 0.8)
+boulder = material("Boulder", (0.47, 0.46, 0.43), 0.6)
+stone = material("Stone", (0.33, 0.30, 0.27), 0.6)  # lighter grey glared at the spawn
 
 MEADOW, MR = (0.0, 0.0, 0.0), 14.0
 POND, PR = (0.0, 50.0, 10.0), 8.0
@@ -136,12 +138,23 @@ for i, (lat, lon) in enumerate([(55, 20), (40, 140), (25, 200), (60, 250), (10, 
 for i in range(18):
     lat, lon = (i * 37) % 140 - 70, i * 61
     flower(f"Flower{i}", MEADOW, MR, lat, lon, petal_a if i % 2 else petal_b)
+for i, lat in enumerate((80, 70, 60)):  # a trail from the spawn to the Pond pad
+    ent(f"ShardTrail{i}", "shard", surface(MEADOW, MR, lat, 90, 1.0)[0])
+for i, x in enumerate((MR + 0.3, -MR - 0.3)):  # low logs across the equator lap, to hop mid-run
+    bpy.ops.mesh.primitive_cube_add(size=1, location=(x, 0, 0))
+    log = finish(bpy.context.object, f"HopLog{i}", bark)
+    log.scale = (1.0, 0.9, 4.0)
+for i, (lat, lon, r) in enumerate([(-45, 180, 1.3), (-50, 140, 1.0)]):  # a reward spot on the bare south side
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=12, radius=r, location=surface(MEADOW, MR, lat, lon, 0.6)[0])
+    finish(bpy.context.object, f"Boulder{i}", boulder, smooth=True)
+for i, (lat, lon) in enumerate([(-45, 160), (-55, 160)]):
+    ent(f"ShardSouth{i}", "shard", surface(MEADOW, MR, lat, lon, 1.0)[0])
 for i in range(16):  # shards around the equator: the first lap teaches running around a planet
     ent(f"ShardMeadow{i}", "shard", surface(MEADOW, MR, 0, i * 22.5, 1.0)[0])
 
 # --- Pond: ahead ----------------------------------------------------------------------------------
 planet("Pond", POND, PR, pond_mat, grav_radius=20.0, strength=24.0)
-pad("PadToPond", MEADOW, MR, 50, 90, POND, PR)
+pad("PadToPond", MEADOW, MR, 50, 90, POND, speed=44.0, lift=0.5)
 for i, (lat, lon) in enumerate([(-40, -90), (-10, -60), (20, -120), (0, 180), (35, 150), (60, 30)]):
     p, n = surface(POND, PR, lat, lon, 0.05)
     bpy.ops.mesh.primitive_cylinder_add(vertices=20, radius=1.3 + 0.2 * (i % 2), depth=0.15, location=p)
@@ -150,13 +163,13 @@ ent("CheckpointPond", "checkpoint", surface(POND, PR, -30, -90, 1.05)[0])
 ent("CorePond", "core", surface(POND, PR, 30, 90, 1.6)[0])  # the far side: walk around to find it
 for i in range(6):
     ent(f"ShardPond{i}", "shard", surface(POND, PR, 0, -90 + i * 30, 1.0)[0])
-pad("PadPondHome", POND, PR, -60, -90, MEADOW, MR)
+pad("PadPondHome", POND, PR, -60, -90, MEADOW, speed=34.0, lift=0.8)
 
 # --- Orchard: a cube planetoid to the right -------------------------------------------------------
 bpy.ops.mesh.primitive_cube_add(size=OH * 2, location=ORCHARD)
 finish(bpy.context.object, "Orchard", soil)
 empty("OrchardGravity", ORCHARD, (OH, OH, OH), apo_gravity="box", apo_radius=14.0, apo_strength=26.0, apo_blend=4.0)
-pad("PadToOrchard", MEADOW, MR, 10, 15, ORCHARD, OH * 1.3)
+pad("PadToOrchard", MEADOW, MR, 10, 15, ORCHARD, speed=42.0, lift=0.5)
 top = Vector(ORCHARD) + Vector((0, 0, OH))
 for i, (dx, dy, h) in enumerate([(-3, -3, 1.0), (-0.5, -3, 2.0), (2, -3, 3.0), (2, -0.5, 4.0), (2, 2, 5.0)]):
     bpy.ops.mesh.primitive_cube_add(size=1, location=top + Vector((dx, dy, h / 2)))
@@ -183,7 +196,7 @@ ent("CheckpointOrchardSide", "checkpoint", side + Vector((3, -1.05, 0)))
 bpy.ops.mesh.primitive_torus_add(major_radius=VR, minor_radius=VT, major_segments=72, minor_segments=20, location=VINE)
 finish(bpy.context.object, "Vine", vine_mat, smooth=True)
 empty("VineGravity", VINE, apo_gravity="ring", apo_length=VR, apo_radius=VT + 9.0, apo_strength=26.0, apo_blend=3.0)
-pad("PadToVine", MEADOW, MR, 15, 220, (VINE[0] + VR * 0.7, VINE[1] + VR * 0.7, VINE[2]), VT)
+pad("PadToVine", MEADOW, MR, 15, 220, (VINE[0] + VR * 0.7, VINE[1] + VR * 0.7, VINE[2]), speed=40.0, lift=0.0)
 for i in range(16):  # shards along the top of the ring: run the loop
     a = 2 * math.pi * i / 16
     ent(f"ShardVine{i}", "shard", (VINE[0] + VR * math.cos(a), VINE[1] + VR * math.sin(a), VINE[2] + VT + 1.0))
@@ -191,10 +204,53 @@ ent("CoreVine", "core", (VINE[0] - VR, VINE[1], VINE[2] - VT - 1.6))  # under th
 ent("HealthUpVine", "healthup", (VINE[0], VINE[1] - VR, VINE[2] + VT + 1.2))
 ent("CheckpointVine", "checkpoint", (VINE[0] + VR * 0.7, VINE[1] + VR * 0.7, VINE[2] + VT + 1.05))
 ring_top = Vector((VINE[0] + VR * 0.7, VINE[1] - VR * 0.7, VINE[2] + VT + 0.05))
-e = ent("PadVineHome", "launchpad", ring_top, apo_speed=34.0)
-orient(e, ((Vector(MEADOW) - ring_top).normalized() + UP * 0.8).normalized())
+e = ent("PadVineHome", "launchpad", ring_top, apo_speed=30.0)  # 34 with more lift overshot the Meadow
+orient(e, ((Vector(MEADOW) - ring_top).normalized() + UP * 0.3).normalized())
 bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=1.4, depth=0.3, location=ring_top)
 finish(bpy.context.object, "PadVineHomeDisc", pad_mat)
+
+# --- Acorn: a hidden moon past the Orchard ----------------------------------------------------------
+# The shard line down the Orchard's +X face leads round to its underside, where a pad launches
+# to the Acorn, a small moon holding the hidden Core. A pad on the Acorn returns to the Orchard.
+ACORN, AR = (80.0, 14.0, -30.0), 4.5
+acorn_mat = material("Acorn", (0.72, 0.52, 0.30), 0.5)
+planet("Acorn", ACORN, AR, acorn_mat, grav_radius=13.0, strength=22.0, segments=40)
+under = Vector(ORCHARD) + Vector((3.0, 0, -OH - 0.05))
+e = ent("PadToAcorn", "launchpad", under, apo_speed=30.0)
+orient(e, (Vector(ACORN) - under).normalized())
+bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=1.4, depth=0.3, location=under)
+finish(bpy.context.object, "PadToAcornDisc", pad_mat)
+ent("CheckpointOrchardUnder", "checkpoint", under + Vector((-4.0, 0, -1.05)))
+for i in range(3):  # finish the shard line round the bottom edge to the pad
+    ent(f"ShardOrchardUnder{i}", "shard", Vector(ORCHARD) + Vector((OH - 1.5 * i, 0, -OH - 1.0)))
+ent("CoreAcorn", "core", surface(ACORN, AR, -60, 0, 1.6)[0])  # the hidden Core, on the moon's far side
+ent("CheckpointAcorn", "checkpoint", surface(ACORN, AR, 40, 200, 1.05)[0])
+for i, (lat, lon) in enumerate([(10, 90), (10, 270), (-20, 0)]):
+    tree(f"AcornTree{i}", ACORN, AR, lat, lon, height=2.5)
+p_home, n_home = surface(ACORN, AR, 30, 180, 0.05)
+e = ent("PadAcornHome", "launchpad", p_home, apo_speed=30.0)
+orient(e, n_home)
+bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=1.4, depth=0.3, location=p_home)
+orient(finish(bpy.context.object, "PadAcornHomeDisc", pad_mat), n_home)
+
+# Launch tuning from the game's own movement code (build/release/level_sim.exe <pak> tune <pad> <field>):
+# each pad gets the robust launch (+/-2 m/s still lands) whose flight is closest to 2.2 s. Directions
+# are in game coordinates (Y up). Re-run the tuner after moving a pad or a planet.
+PAD_TUNING = {
+    "PadToPond": (39.0, (0.000, 0.054, -0.999)),
+    "PadPondHome": (25.0, (0.000, -0.504, 0.864)),
+    "PadToOrchard": (40.0, (0.964, -0.017, -0.265)),
+    "PadOrchardHome": (34.0, (-0.793, 0.127, 0.596)),
+    "PadToVine": (43.0, (-0.759, 0.079, 0.647)),
+    "PadVineHome": (33.0, (0.552, 0.317, -0.771)),
+    "PadToAcorn": (43.0, (0.788, -0.616, 0.000)),
+    "PadAcornHome": (18.0, (-0.810, 0.587, 0.000)),
+}
+for name, (speed, d) in PAD_TUNING.items():
+    e = bpy.data.objects[name]
+    e["apo_speed"] = speed
+    e.rotation_mode = "QUATERNION"
+    e.rotation_quaternion = UP.rotation_difference(Vector((d[0], -d[2], d[1])))
 
 bpy.ops.export_scene.gltf(filepath=out_path, export_format="GLB", export_extras=True, export_yup=True, export_apply=True)
 print("exported", out_path)

@@ -858,8 +858,38 @@ static void poll_level_reload(GameState* s, f32 frame_dt) {
     u64 t = g_engine->asset_time(level_path(s->map_id));
     if (!t || t == s->level_time) return;
     PlayerState keep = s->player;
+    // Keep the run's progress across a live edit: what was collected stays collected, and
+    // health and the checkpoint carry over. Entities match by type and position.
+    static Entity old_defs[MAX_ENTITIES];
+    static GameplayState old_play;
+    u32 old_count = s->map.entity_count < MAX_ENTITIES ? s->map.entity_count : MAX_ENTITIES;
+    memcpy(old_defs, s->map.entity_defs, sizeof(Entity) * old_count);
+    old_play = s->gameplay;
     build_world(s);
     s->player = keep;
+    GameplayState* g = &s->gameplay;
+    for (u32 i = 0; i < MAX_ENTITIES; ++i) {
+        if (!g->entities.alive[i]) continue;
+        const Entity& e = g->entities.items[i];
+        if (e.type != ENT_SHARD && e.type != ENT_CORE && e.type != ENT_HEALTHUP) continue;
+        bool existed = false, still_there = false;
+        for (u32 j = 0; j < old_count && !existed; ++j)
+            existed = old_defs[j].type == e.type && length(old_defs[j].pos - e.pos) < 0.3f;
+        for (u32 j = 0; existed && j < MAX_ENTITIES && !still_there; ++j)
+            still_there = old_play.entities.alive[j] && old_play.entities.items[j].type == e.type &&
+                          length(old_play.entities.items[j].pos - e.pos) < 0.3f;
+        if (!existed || still_there) continue;
+        g->entities.alive[i] = 0;  // collected before the edit
+        g->entities.live -= 1;
+        if (e.type == ENT_SHARD) g->shards += 1;
+        if (e.type == ENT_CORE) g->cores += 1;
+    }
+    g->health = old_play.health;
+    g->max_health = old_play.max_health;
+    g->deaths = old_play.deaths;
+    g->checkpoint_pos = old_play.checkpoint_pos;
+    g->checkpoint_yaw = old_play.checkpoint_yaw;
+    g->checkpoint_index = -1;
     s->player.ground_body = -1;
     s->player.flags &= ~PF_GROUNDED;
     if (s->mode == MODE_PLAY) start_recording(s);

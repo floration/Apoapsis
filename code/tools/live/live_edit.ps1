@@ -2,9 +2,9 @@
 # and the safety rules) to assets_src\levels\<Level>.glb in headless Blender. The running game
 # re-bakes and reloads the level by itself.
 #
-#   powershell -File code\tools\live\live_edit.ps1 -Ops live\ops.json [-Level garden]
-#   powershell -File code\tools\live\live_edit.ps1 -Ops describe     (writes live\level_objects.txt)
-#   powershell -File code\tools\live\live_edit.ps1 -Ops undo         (restores the previous version)
+#   powershell -ExecutionPolicy Bypass -File code\tools\live\live_edit.ps1 -Ops live\ops.json [-Level garden]
+#   powershell -ExecutionPolicy Bypass -File code\tools\live\live_edit.ps1 -Ops describe     (writes live\level_objects.txt)
+#   powershell -ExecutionPolicy Bypass -File code\tools\live\live_edit.ps1 -Ops undo         (restores the previous version)
 
 param([Parameter(Mandatory = $true)][string]$Ops, [string]$Level = "garden")
 
