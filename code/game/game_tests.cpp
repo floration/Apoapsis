@@ -368,18 +368,18 @@ static void test_jump_buffer(TestContext* t) {
     TEST_CHECK(t, jumps == 0);
 }
 
-// Walking off a 1 m ledge: a jump shortly after leaving it still counts (coyote time).
+// Walking off a 3 m ledge: a jump shortly after leaving it still counts (coyote time).
 // press_at < 0 is a dry run that reports the last tick the player stood on the ledge.
 static u32 ledge_jump(const MoveTuning* m, i32 press_at, u32* last_on_ledge) {
     world_floor(&g_tw);
-    coll_add_box(&g_tw, V3(0, 0.5f, 0), V3(1, 0.5f, 5), quat_identity());
-    PlayerState s = spawn_settled(V3(0, 1.02f, 0), YAW_PLUS_X, m, &g_tw);
+    coll_add_box(&g_tw, V3(0, 1.5f, 0), V3(1, 1.5f, 5), quat_identity());
+    PlayerState s = spawn_settled(V3(0, 3.02f, 0), YAW_PLUS_X, m, &g_tw);
     PlayerCmd c = cmd_none(YAW_PLUS_X);
     c.move_fwd = 1;
     for (u32 i = 0; i < 1000; ++i) {
         c.pressed = (i32)i == press_at ? BTN_JUMP : 0;
         player_tick(&s, &c, m, &g_tw, TICK, nullptr);
-        if (press_at < 0 && (s.flags & PF_GROUNDED) && s.pos.y > 0.5f) *last_on_ledge = i;
+        if (press_at < 0 && (s.flags & PF_GROUNDED) && s.pos.y > 2.5f) *last_on_ledge = i;
     }
     return s.jumps;
 }
