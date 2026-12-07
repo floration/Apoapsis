@@ -19,6 +19,25 @@ float filtered_checker(vec2 p) {
     return 0.5 - 0.5 * i.x * i.y;
 }
 
+// Sun shadow: 3x3 PCF on the shadow map, with a normal offset against acne. 1 = lit.
+float sun_shadow(vec3 world, vec3 n) {
+    if (frame.shadow.z <= 0.0) return 1.0;
+    vec4 lp = frame.light_view_proj * vec4(world + n * frame.shadow.w, 1.0);
+    vec3 p = lp.xyz / lp.w;
+    vec2 uv = p.xy * 0.5 + 0.5;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || p.z > 1.0) return 1.0;
+    float lit = 0.0;
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x) {
+            float d = texture(textures[TEX_SHADOW], uv + vec2(x, y) * frame.shadow.x).r;
+            lit += (p.z - frame.shadow.y <= d) ? 1.0 : 0.0;
+        }
+    lit /= 9.0;
+    // Fade out toward the edge of the map so the boundary never shows.
+    vec2 edge = smoothstep(vec2(0.0), vec2(0.08), uv) * smoothstep(vec2(0.0), vec2(0.08), 1.0 - uv);
+    return mix(1.0, lit, edge.x * edge.y * frame.shadow.z);
+}
+
 void main() {
     vec3 n = normalize(v_normal);
 
@@ -34,11 +53,12 @@ void main() {
     // Soft two-band toon diffuse, a sky/ground ambient, a little specular and a rim light
     // so silhouettes stay readable against the dark sky.
     float ndl = dot(n, l);
-    float diffuse = smoothstep(-0.05, 0.05, ndl) * 0.75 + max(ndl, 0.0) * 0.25;
+    float sh = ndl > 0.0 ? sun_shadow(v_world_pos, n) : 1.0;
+    float diffuse = (smoothstep(-0.05, 0.05, ndl) * 0.75 + max(ndl, 0.0) * 0.25) * sh;
     float hemi = n.y * 0.5 + 0.5;
     vec3 ambient = frame.ambient.rgb * mix(0.55, 1.0, hemi);
     vec3 h = normalize(l + v);
-    float spec = pow(max(dot(n, h), 0.0), 48.0) * step(0.0, ndl) * 0.35;
+    float spec = pow(max(dot(n, h), 0.0), 48.0) * step(0.0, ndl) * 0.35 * sh;
     float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.25;
 
     vec3 albedo = pc.color.rgb * shade;

@@ -227,7 +227,20 @@ static void test_font_bake_and_text(TestContext* t) {
     TEST_CHECK(t, o.x == 10.0f && o.y == 20.0f + (f32)font.cell_h);
 }
 
+// The sun shadow matrix: points nearer the sun get smaller depth, the camera's surroundings land
+// inside the map, and depth stays within 0..1.
+static void test_shadow_matrix(TestContext* t) {
+    vec3 sun = normalize_or_zero(V3(0.3f, 1.0f, 0.2f));
+    mat4 m = shadow_matrix(V3(5, 0, -3), sun);
+    vec4 a = m * V4(5, 0, -3, 1), b = m * V4(5, 2, -3, 1), c = m * V4(5 + 60, 0, -3, 1);
+    TEST_CHECK(t, b.z < a.z);
+    TEST_CHECK(t, a.z > 0.0f && a.z < 1.0f && b.z > 0.0f);
+    TEST_CHECK(t, absf(a.x) < 0.05f && absf(a.y) < 0.05f);
+    TEST_CHECK(t, absf(c.x) < 1.0f && absf(c.y) < 1.0f);
+}
+
 static const TestCase g_render_tests[] = {
+    {"render.shadow_matrix", test_shadow_matrix},
     {"gpu.range_alloc_basic", test_range_alloc_basic},
     {"gpu.range_alloc_stress", test_range_alloc_stress},
     {"gpu.ring_alloc", test_ring_alloc},
