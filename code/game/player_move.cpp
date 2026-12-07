@@ -258,6 +258,12 @@ static void do_jump(PlayerState* s, const MoveTuning* m, PlayerDebug* dbg) {
     if (dbg) dbg->jumped = true;
 }
 
+// Speed along the ground while grounded (velocity lies in the ground plane), else tangential.
+static f32 move_speed(const PlayerState* s) {
+    if (s->flags & PF_GROUNDED) return length(reject_from(s->vel, s->ground_normal));
+    return player_tangent_speed(s);
+}
+
 static bool try_uncrouch(const MoveCtx* c, PlayerState* s, f32 stand_h, bool grounded) {
     f32 dh = stand_h - s->height;
     if (dh <= 0.0f) {
@@ -335,7 +341,7 @@ void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, cons
         }
         s->height = crouch_h;
         s->flags |= PF_CROUCHED;
-        if (grounded && player_tangent_speed(s) >= m->slide_entry_speed) s->flags |= PF_SLIDING;
+        if (grounded && move_speed(s) >= m->slide_entry_speed) s->flags |= PF_SLIDING;
     } else if (!want_crouch && (s->flags & PF_CROUCHED)) {
         if (try_uncrouch(&c, s, stand_h, grounded)) s->flags &= ~(PF_CROUCHED | PF_SLIDING);
     }
@@ -394,7 +400,7 @@ void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, cons
     SweepHit h = sweep(&c, s->pos, s->height, down);
     bool on_ground = false;
     vec3 before = s->pos;
-    if (h.hit && dot(s->vel, up) <= 0.25f) {
+    if (h.hit) {
         if (dot(h.normal, up) >= c.walk_cos) {
             if (reach_down * h.t <= probe && dot(s->vel, h.normal) <= 0.25f) {
                 s->pos = move_to_hit(s->pos, down, h, c.skin);
@@ -404,7 +410,9 @@ void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, cons
         } else {
             vec3 rel = h.point - s->pos;
             f32 dh = dot(rel, up);
-            if (length(reject_from(rel, up)) <= r && dh <= c.skin && dh >= -probe) {
+            // An edge, not a steep face: the contact normal differs from the triangle's own normal.
+            bool edge = h.tri >= 0 && absf(dot(h.normal, w->tris[h.tri].n)) < 0.999f;
+            if (edge && length(reject_from(rel, up)) <= r && dh <= c.skin && dh >= -probe && dot(s->vel, up) <= 0.25f) {
                 s->pos += up * (dh + c.skin);
                 s->ground_normal = up;
                 on_ground = true;
@@ -422,7 +430,8 @@ void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, cons
                 dbg->landed = true;
                 dbg->land_speed = player_tangent_speed(s);
             }
-            if (crouched && player_tangent_speed(s) >= m->slide_entry_speed) s->flags |= PF_SLIDING;
+            s->flags |= PF_GROUNDED;  // so move_speed measures along the new ground
+            if (crouched && move_speed(s) >= m->slide_entry_speed) s->flags |= PF_SLIDING;
         }
         if (dot(s->vel, s->ground_normal) < 0.0f) s->vel = reject_from(s->vel, s->ground_normal);
         s->flags |= PF_GROUNDED;
@@ -431,7 +440,7 @@ void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, cons
     } else {
         s->flags &= ~(PF_GROUNDED | PF_SLIDING);
         s->air_time += dt;
-    }    if ((s->flags & PF_SLIDING) && player_tangent_speed(s) < m->slide_exit_speed) s->flags &= ~PF_SLIDING;
+    }    if ((s->flags & PF_SLIDING) && move_speed(s) < m->slide_exit_speed) s->flags &= ~PF_SLIDING;
     if (s->jump_buffer > 0.0f) s->jump_buffer = maxf(s->jump_buffer - dt, 0.0f);
 
     // Eye height eases toward the capsule's eye level (instant in the air, where it never jumps).
