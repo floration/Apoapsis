@@ -715,6 +715,29 @@ static bool create_sphere(Renderer* r) {
            upload_to_buffer(&r->uploader, m->indices.buffer, 0, g_sphere_indices, isize);
 }
 
+static MeshVertex g_torus_vertices[TORUS_VERTS];
+static u16 g_torus_indices[TORUS_VERTS];
+static vec3 g_torus_pos[TORUS_VERTS], g_torus_nrm[TORUS_VERTS];
+
+static bool create_torus(Renderer* r) {
+    u32 n = torus_build(g_torus_pos, g_torus_nrm);
+    for (u32 i = 0; i < n; ++i) {
+        vec3 p = g_torus_pos[i], q = g_torus_nrm[i];
+        g_torus_vertices[i] = {p.x, p.y, p.z, q.x, q.y, q.z};
+        g_torus_indices[i] = (u16)i;
+    }
+    MeshGpu* m = &r->meshes[MESH_TORUS];
+    u64 vsize = (u64)n * sizeof(MeshVertex), isize = (u64)n * sizeof(u16);
+    if (!gpu_create_buffer(&r->mem, vsize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &m->vertices) ||
+        !gpu_create_buffer(&r->mem, isize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &m->indices))
+        return false;
+    m->index_count = n;
+    return upload_to_buffer(&r->uploader, m->vertices.buffer, 0, g_torus_vertices, vsize) &&
+           upload_to_buffer(&r->uploader, m->indices.buffer, 0, g_torus_indices, isize);
+}
+
 bool renderer_upload_font(Renderer* r, const FontAtlas* font) {
     if (!gpu_create_image(&r->mem, font->width, font->height, VK_FORMAT_R8_UNORM,
                           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SAMPLE_COUNT_1_BIT,
@@ -773,7 +796,7 @@ bool renderer_init(Renderer* r, Arena* permanent, HINSTANCE instance, HWND hwnd,
     RECT rc;
     GetClientRect(hwnd, &rc);
     create_swapchain(r, (u32)(rc.right - rc.left), (u32)(rc.bottom - rc.top));
-    if (!create_descriptors(r) || !create_frames(r) || !create_cube(r) || !create_sphere(r)) return false;
+    if (!create_descriptors(r) || !create_frames(r) || !create_cube(r) || !create_sphere(r) || !create_torus(r)) return false;
     if (!build_pipelines(r)) return false;
     read_shader_times(r, r->shader_times);
     return true;

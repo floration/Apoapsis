@@ -12,6 +12,7 @@ static void add_box(TestMap* m, vec3 center, vec3 half, quat rot, vec3 rgb, f32 
     if (m->count >= MAP_MAX_BOXES) return;
     MapBox* b = &m->boxes[m->count++];
     b->mesh = MESH_CUBE;
+    b->kin = -1;
     b->center = center;
     b->half = half;
     b->rot = rot;
@@ -38,6 +39,7 @@ void test_map_build(TestMap* m, CollWorld* w) {
     m->count = 0;
     m->has_gravity = false;
     gravity_clear(&m->gravity);
+    m->kin.count = 0;
     m->spawn_pos = V3(0, 0.02f, 0);
     m->spawn_yaw = 0;
     const quat I = quat_identity();
@@ -198,6 +200,7 @@ static void add_planet(TestMap* m, CollWorld* w, vec3 center, f32 radius, vec3 r
     MapBox* b = &m->boxes[m->count++];
     *b = {};
     b->mesh = MESH_SPHERE;
+    b->kin = -1;
     b->center = center;
     b->half = V3(radius, radius, radius);
     b->rot = quat_identity();
@@ -207,12 +210,15 @@ static void add_planet(TestMap* m, CollWorld* w, vec3 center, f32 radius, vec3 r
         coll_add_tri(w, center + g_ico[i] * radius, center + g_ico[i + 1] * radius, center + g_ico[i + 2] * radius);
 }
 
+static void planet_map_extras(TestMap* m, CollWorld* w);
+
 void planet_map_build(TestMap* m, CollWorld* w) {
     m->count = 0;
     coll_clear(w);
     m->has_gravity = true;
     GravityWorld* g = &m->gravity;
     gravity_clear(g);
+    m->kin.count = 0;
     m->spawn_pos = V3(0, 0.02f, 0);
     m->spawn_yaw = 0;
     const quat I = quat_identity();
@@ -221,7 +227,7 @@ void planet_map_build(TestMap* m, CollWorld* w) {
     // Start platform with ordinary downward gravity (priority 1 beats the planets near it).
     add_box(m, V3(0, -0.5f, 0), V3(6, 0.5f, 6), I, V3(0.45f, 0.47f, 0.52f), 1.0f);
     GravityField* f = gravity_add(g, GRAV_PLANAR, V3(0, -5, 0), 0, G, 1);
-    f->half = V3(9, 15, 9);
+    f->half = V3(20, 15, 12);
 
     // Planet A, straight ahead and a little below: jump off the platform's far edge to reach it.
     vec3 a = V3(0, -8, -34);
@@ -231,7 +237,7 @@ void planet_map_build(TestMap* m, CollWorld* w) {
     // Planet B, small and far: its field overlaps A's, so you can fall from one to the other.
     vec3 b = V3(28, 6, -58);
     add_planet(m, w, b, 6, V3(0.35f, 0.55f, 0.9f));
-    gravity_add(g, GRAV_POINT, b, 18, G, 0)->blend = 4;
+    gravity_add(g, GRAV_POINT, b, 18, 32, 0)->blend = 4;  // small bodies pull harder
 
     // Cube planet C: rounded-box gravity, so every face is "down" and you can walk over edges.
     vec3 cc = V3(-30, -4, -62);
@@ -248,7 +254,87 @@ void planet_map_build(TestMap* m, CollWorld* w) {
     f->blend = 3;
 
     for (u32 i = 0; i < m->count; ++i)
-        if (m->boxes[i].mesh == MESH_CUBE) coll_add_box(w, m->boxes[i].center, m->boxes[i].half, m->boxes[i].rot);
+        if (m->boxes[i].mesh == MESH_CUBE && m->boxes[i].kin < 0)
+            coll_add_box(w, m->boxes[i].center, m->boxes[i].half, m->boxes[i].rot);
+
+    planet_map_extras(m, w);
+}
+
+// Moving platforms, a gravity rail and a ring world (second M2 pass).
+static void add_kinematic(TestMap* m, CollWorld* w, u32 motion, vec3 center, vec3 half, vec3 axis, f32 amplitude,
+                          f32 period, f32 rate, vec3 rgb) {
+    if (m->kin.count >= KIN_MAX_BODIES || m->count >= MAP_MAX_BOXES) return;
+    i32 ki = (i32)m->kin.count++;
+    KinBody* k = &m->kin.b[ki];
+    *k = {};
+    k->motion = motion;
+    k->center0 = center;
+    k->rot0 = quat_identity();
+    k->half = half;
+    k->axis = normalize_or(axis, V3(0, 1, 0));
+    k->amplitude = amplitude;
+    k->period = period;
+    k->rate = rate;
+    k->pos = k->prev_pos = center;
+    k->rot = k->prev_rot = k->rot0;
+    k->first_tri = w->count;
+    w->current_body = ki;
+    coll_add_box(w, center, half, k->rot0);
+    w->current_body = -1;
+    add_box(m, center, half, k->rot0, rgb, 0.6f);
+    m->boxes[m->count - 1].kin = ki;
+}
+
+static void planet_map_extras(TestMap* m, CollWorld* w) {
+    GravityWorld* g = &m->gravity;
+    // On the start area: a spinning disc, a platform sliding sideways and an elevator.
+    add_kinematic(m, w, KIN_SPIN, V3(13, -0.5f, 0), V3(4, 0.5f, 4), V3(0, 1, 0), 0, 0, 0.6f, V3(0.9f, 0.4f, 0.4f));
+    add_kinematic(m, w, KIN_SLIDE, V3(0, 1.5f, 9), V3(2, 0.25f, 2), V3(1, 0, 0), 8, 6, 0, V3(0.9f, 0.8f, 0.3f));
+    add_kinematic(m, w, KIN_SLIDE, V3(-12, 2.5f, 0), V3(2, 0.25f, 2), V3(0, 1, 0), 2.5f, 5, 0, V3(0.4f, 0.9f, 0.8f));
+
+    // Gravity rail: a pipe from the cube planet's far face out to the ring world. Its spline
+    // field pulls you toward the pipe, so you can run along it (and around it).
+    const vec3 rail[] = {V3(-30, -4, -70), V3(-34, -2, -77), V3(-40, 0, -84), V3(-46, 2, -89), V3(-50, 3, -92)};
+    GravityField* f = gravity_add_spline(g, rail, ARRAY_COUNT(rail), 4, 25, 0);
+    if (f) {
+        f->blend = 2;
+        const u32 N = 32;
+        vec3 prev = gravity_spline_point(g, f, 0.0f);
+        for (u32 i = 1; i <= N; ++i) {
+            vec3 cur = gravity_spline_point(g, f, (f32)i / (f32)N);
+            vec3 d = cur - prev;
+            f32 len = length(d);
+            if (len > 1e-4f) {
+                add_box(m, (prev + cur) * 0.5f, V3(0.35f, 0.35f, len * 0.5f + 0.02f),
+                        quat_from_to(V3(0, 0, 1), d / len), V3(0.85f, 0.85f, 0.95f), 0.3f);
+                coll_add_box(w, m->boxes[m->count - 1].center, m->boxes[m->count - 1].half, m->boxes[m->count - 1].rot);
+            }
+            prev = cur;
+        }
+    }
+
+    // Ring world: a torus you walk around (ring gravity pulls toward the tube's centre circle).
+    vec3 rc = V3(-60, 3, -103);
+    f32 ring_r = 12.0f, tube_r = ring_r * TORUS_MINOR;
+    if (m->count < MAP_MAX_BOXES) {
+        MapBox* b = &m->boxes[m->count++];
+        *b = {};
+        b->mesh = MESH_TORUS;
+        b->kin = -1;
+        b->center = rc;
+        b->half = V3(ring_r, ring_r, ring_r);
+        b->rot = quat_identity();
+        b->color = V4(0.85f, 0.45f, 0.7f, 0.7f);
+        static vec3 pos[TORUS_VERTS], nrm[TORUS_VERTS];
+        u32 n = torus_build(pos, nrm);
+        for (u32 i = 0; i + 2 < n; i += 3)
+            coll_add_tri(w, rc + pos[i] * ring_r, rc + pos[i + 1] * ring_r, rc + pos[i + 2] * ring_r);
+    }
+    f = gravity_add(g, GRAV_RING, rc, tube_r + 9.0f, 28, 0);
+    if (f) {
+        f->length = ring_r;
+        f->blend = 3;
+    }
 }
 
 void map_build(u32 id, TestMap* map, CollWorld* world) {

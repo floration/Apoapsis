@@ -9,6 +9,7 @@
 
 #include "physics/collision.h"
 #include "physics/gravity.h"
+#include "physics/kinematic.h"
 
 // Tuning, loaded from tuning/movement.cfg. All f32 so the cfg binder can fill it; flags are
 // 0 or 1. Recorded verbatim into replays, so a replay plays with the values it was made with.
@@ -76,6 +77,7 @@ struct PlayerState {
     f32 jump_buffer;     // seconds a jump press stays valid
     f32 air_time;        // seconds since last grounded
     f32 void_time;       // seconds outside every gravity field
+    i32 ground_body;     // kinematic body we stand on, -1 for static ground or none (velocity is relative to it)
     u32 flags;
     u32 jumps;
     u32 ticks;
@@ -94,15 +96,18 @@ struct PlayerDebug {
 };
 
 struct SimWorld {
-    const CollWorld* coll;
+    CollWorld* coll;           // non-const: moving platforms rewrite their triangles each tick
     const GravityWorld* grav;  // null: uniform default_gravity along -Y
     vec3 spawn_pos;
     f32 spawn_yaw;
+    KinSet* kin;               // moving platforms (optional)
 };
 
 void player_spawn(PlayerState* s, vec3 pos, f32 yaw, const MoveTuning* m);
 void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const CollWorld* w,
                  const GravityWorld* grav, f32 dt, PlayerDebug* dbg);
+void player_tick_world(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const SimWorld* world, f32 dt,
+                       PlayerDebug* dbg);
 // player_tick plus respawn (void or BTN_RESPAWN). The replay system steps this.
 void sim_step(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const SimWorld* world, f32 dt,
               PlayerDebug* dbg);

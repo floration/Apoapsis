@@ -2,7 +2,10 @@
 
 #include "physics/gravity.h"
 
-void gravity_clear(GravityWorld* w) { w->count = 0; }
+void gravity_clear(GravityWorld* w) {
+    w->count = 0;
+    w->spline_count = 0;
+}
 
 GravityField* gravity_add(GravityWorld* w, u32 shape, vec3 center, f32 radius, f32 strength, i32 priority) {
     if (w->count >= GRAVITY_MAX_FIELDS) return nullptr;
@@ -18,9 +21,57 @@ GravityField* gravity_add(GravityWorld* w, u32 shape, vec3 center, f32 radius, f
     return f;
 }
 
+static vec3 catmull_rom(vec3 p0, vec3 p1, vec3 p2, vec3 p3, f32 t) {
+    f32 t2 = t * t, t3 = t2 * t;
+    return (p1 * 2.0f + (p2 - p0) * t + (p0 * 2.0f - p1 * 5.0f + p2 * 4.0f - p3) * t2 + (p1 * 3.0f - p0 - p2 * 3.0f + p3) * t3) * 0.5f;
+}
+
+vec3 gravity_spline_point(const GravityWorld* w, const GravityField* f, f32 t) {
+    const vec3* p = &w->spline[f->spline_first];
+    u32 n = f->spline_count;
+    f32 x = clampf(t, 0.0f, 1.0f) * (f32)(n - 1);
+    u32 i = (u32)x;
+    if (i >= n - 1) i = n - 2;
+    f32 u = x - (f32)i;
+    vec3 a = i > 0 ? p[i - 1] : p[i] * 2.0f - p[i + 1];
+    vec3 d = i + 2 < n ? p[i + 2] : p[i + 1] * 2.0f - p[i];
+    return catmull_rom(a, p[i], p[i + 1], d, u);
+}
+
+GravityField* gravity_add_spline(GravityWorld* w, const vec3* points, u32 count, f32 radius, f32 strength, i32 priority) {
+    if (count < 2 || w->spline_count + count > ARRAY_COUNT(w->spline)) return nullptr;
+    GravityField* f = gravity_add(w, GRAV_SPLINE, points[0], radius, strength, priority);
+    if (!f) return nullptr;
+    f->spline_first = w->spline_count;
+    f->spline_count = count;
+    for (u32 i = 0; i < count; ++i) w->spline[w->spline_count++] = points[i];
+    return f;
+}
+
+// Nearest point on the curve, by walking a 16-step polyline per control segment.
+static vec3 spline_nearest(const GravityWorld* w, const GravityField* f, vec3 p) {
+    u32 steps = (f->spline_count - 1) * 16;
+    vec3 prev = gravity_spline_point(w, f, 0.0f), best = prev;
+    f32 best_d = length_sq(p - prev);
+    for (u32 i = 1; i <= steps; ++i) {
+        vec3 cur = gravity_spline_point(w, f, (f32)i / (f32)steps);
+        vec3 seg = cur - prev;
+        f32 l2 = length_sq(seg);
+        f32 s = l2 > 1e-12f ? clampf(dot(p - prev, seg) / l2, 0.0f, 1.0f) : 0.0f;
+        vec3 q = prev + seg * s;
+        f32 d = length_sq(p - q);
+        if (d < best_d) {
+            best_d = d;
+            best = q;
+        }
+        prev = cur;
+    }
+    return best;
+}
+
 // For field f at point p: the pull direction (unit, may be zero at a singular point) and the
 // depth inside the field's boundary (negative = outside).
-static bool field_eval(const GravityField* f, vec3 p, vec3* dir, f32* depth) {
+static bool field_eval(const GravityWorld* w, const GravityField* f, vec3 p, vec3* dir, f32* depth) {
     vec3 d = p - f->center;
     switch (f->shape) {
         case GRAV_POINT:
@@ -59,6 +110,14 @@ static bool field_eval(const GravityField* f, vec3 p, vec3* dir, f32* depth) {
             *dir = dist > 1e-6f ? to / dist : V3(0, 0, 0);
             return true;
         }
+        case GRAV_SPLINE: {
+            if (f->spline_count < 2) return false;
+            vec3 to = spline_nearest(w, f, p) - p;
+            f32 dist = length(to);
+            *depth = f->radius - dist;
+            *dir = dist > 1e-6f ? to / dist : V3(0, 0, 0);
+            return true;
+        }
         case GRAV_ROUNDED_BOX: {
             vec3 local = quat_rotate(quat_conjugate(f->rot), d);
             vec3 c = V3(clampf(local.x, -f->half.x, f->half.x), clampf(local.y, -f->half.y, f->half.y),
@@ -83,7 +142,7 @@ GravitySample gravity_sample(const GravityWorld* w, vec3 p) {
     for (u32 i = 0; i < w->count; ++i) {
         vec3 dir;
         f32 depth;
-        if (!field_eval(&w->fields[i], p, &dir, &depth) || depth < 0.0f) continue;
+        if (!field_eval(w, &w->fields[i], p, &dir, &depth) || depth < 0.0f) continue;
         if (!any || w->fields[i].priority > best_priority) best_priority = w->fields[i].priority;
         any = true;
     }
@@ -95,7 +154,7 @@ GravitySample gravity_sample(const GravityWorld* w, vec3 p) {
         if (f->priority != best_priority) continue;
         vec3 dir;
         f32 depth;
-        if (!field_eval(f, p, &dir, &depth) || depth < 0.0f) continue;
+        if (!field_eval(w, f, p, &dir, &depth) || depth < 0.0f) continue;
         f32 weight = f->blend > 0.0f ? clampf(depth / f->blend, 0.0f, 1.0f) : 1.0f;
         weight = maxf(weight, 1e-4f);  // on the boundary it still counts
         sum += dir * (f->strength * weight);

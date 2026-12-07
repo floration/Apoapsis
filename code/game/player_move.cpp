@@ -47,6 +47,7 @@ void player_spawn(PlayerState* s, vec3 pos, f32 yaw, const MoveTuning* m) {
     *s = {};
     s->pos = pos;
     s->up = V3(0, 1, 0);  // the first tick samples the real gravity
+    s->ground_body = -1;
     s->body_up = s->up;
     s->frame = quat_identity();
     s->ground_normal = s->up;
@@ -292,8 +293,27 @@ static bool try_uncrouch(const MoveCtx* c, PlayerState* s, f32 stand_h, bool gro
 
 void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const CollWorld* w,
                  const GravityWorld* grav, f32 dt, PlayerDebug* dbg) {
+    SimWorld world = {};
+    world.coll = (CollWorld*)w;
+    world.grav = grav;
+    player_tick_world(s, cmd, m, &world, dt, dbg);
+}
+
+void player_tick_world(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const SimWorld* world, f32 dt,
+                       PlayerDebug* dbg) {
+    const CollWorld* w = world->coll;
+    const GravityWorld* grav = world->grav;
+    const KinSet* kin = world->kin;
     if (dbg) *dbg = {};
     s->ticks += 1;
+    bool grounded_start = (s->flags & PF_GROUNDED) != 0;
+    i32 body_start = grounded_start && kin && s->ground_body >= 0 && (u32)s->ground_body < kin->count ? s->ground_body : -1;
+    // Ride a moving platform: carry the feet and turn the view with it.
+    if (body_start >= 0) {
+        quat delta;
+        s->pos = kin_carry(&kin->b[body_start], s->pos, &delta);
+        s->frame = quat_normalize(delta * s->frame);
+    }
     // Local frame: physics up from gravity at the capsule's centre. In the void there is no
     // gravity and up stays as it was (momentum carries you).
     GravitySample gs = gravity_at(s->pos + s->up * (s->height * 0.5f), m, grav);
@@ -459,6 +479,14 @@ void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, cons
             }
         }
     }
+    // Change of reference frame between platforms: velocity is kept relative to what we stand on.
+    i32 body_now = on_ground && h.tri >= 0 ? w->tris[h.tri].body : -1;
+    if (!kin) body_now = -1;
+    if (body_now != body_start) {
+        if (body_start >= 0) s->vel += kin_point_velocity(&kin->b[body_start], s->pos);  // keep it on jump-off
+        if (body_now >= 0) s->vel -= kin_point_velocity(&kin->b[body_now], s->pos);
+    }
+    s->ground_body = body_now;
     if (on_ground) {
         f32 drop = dot(before - s->pos, up);
         if (drop > 3.0f * c.skin && !airborne) {
@@ -493,7 +521,8 @@ void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, cons
 
 void sim_step(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const SimWorld* world, f32 dt,
               PlayerDebug* dbg) {
-    player_tick(s, cmd, m, world->coll, world->grav, dt, dbg);
+    if (world->kin) kin_update(world->kin, world->coll, (f32)(s->ticks + 1) * dt, dt);
+    player_tick_world(s, cmd, m, world, dt, dbg);
     bool bad = !std::isfinite(s->pos.x) || !std::isfinite(s->pos.y) || !std::isfinite(s->pos.z) ||
                !std::isfinite(s->vel.x) || !std::isfinite(s->vel.y) || !std::isfinite(s->vel.z);
     bool fell = world->grav ? s->void_time > m->void_time_s : s->pos.y < m->void_height;

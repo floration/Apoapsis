@@ -95,7 +95,7 @@ bool replay_step(const Replay* r, ReplayPlayback* pb, PlayerState* s, const SimW
 
 bool replay_run(const Replay* r, const CollWorld* coll, const GravityWorld* grav, PlayerState* out, ReplayPlayback* pb) {
     *pb = {};
-    SimWorld world = {coll, grav, r->h.spawn_pos, r->h.spawn_yaw};
+    SimWorld world = {(CollWorld*)coll, grav, r->h.spawn_pos, r->h.spawn_yaw, nullptr};
     *out = r->h.start;
     while (replay_step(r, pb, out, &world, nullptr)) {
     }
