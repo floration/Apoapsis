@@ -6,6 +6,7 @@
 
 #include "core/core_cfg.cpp"
 #include "core/core_log.cpp"
+#include "game/entities.cpp"
 #include "game/player_move.cpp"
 #include "game/replay.cpp"
 #include "game/test_map.cpp"
@@ -25,7 +26,7 @@
 #endif
 
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 9u
+#define GAME_STATE_LAYOUT 10u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {
@@ -111,6 +112,10 @@ struct GameState {
     f32 step_dist;
     u32 step_count;
     f32 wind_gain, slide_gain;
+
+    GameplayState gameplay;  // health, pickups, checkpoint (part of the deterministic sim)
+    char banner[64];         // big centre message (CORE GET!, CHECKPOINT...)
+    f32 banner_time;
 
     u64 level_time;        // asset_time of the loaded level, to reload it when it is re-baked
     f32 level_poll;
@@ -198,7 +203,7 @@ static void set_replay_msg(GameState* s, const char* msg) {
 
 static void start_recording(GameState* s) {
     replay_begin(&s->rec, &s->player, &s->move, s->tick_dt > 0 ? s->tick_dt : 0.001f, s->sim.spawn_pos,
-                 s->sim.spawn_yaw, build_tag());
+                 s->sim.spawn_yaw, build_tag(), &s->gameplay);
     s->rec.h.map_id = s->map_id;
     s->rec_on = true;
 }
@@ -252,6 +257,8 @@ static void build_world(GameState* s) {
     }
     if (s->map_id != MAP_ORBIT) map_build(s->map_id, &s->map, &s->world);
     coll_build_bvh(&s->world);
+    gameplay_reset(&s->gameplay, s->map.entity_defs, s->map.entity_count, s->map.spawn_pos, s->map.spawn_yaw);
+    s->sim.play = &s->gameplay;
     s->sim.coll = &s->world;
     s->sim.grav = s->map.has_gravity ? &s->map.gravity : nullptr;
     s->sim.kin = s->map.kin.count ? &s->map.kin : nullptr;
@@ -497,6 +504,7 @@ static void begin_playback(GameState* s) {
     }
     s->pb = {};
     s->player = s->play.h.start;
+    if (s->play.h.has_gameplay) memcpy(&s->gameplay, &s->play.h.gameplay, sizeof(GameplayState));
     s->eye = s->eye_prev = player_eye(&s->player);
     s->mode = MODE_REPLAY;
     s->rec_on = false;
@@ -543,6 +551,39 @@ static void queue_sound(GameState* s, u32 sound, vec3 pos, f32 gain, f32 pitch) 
 // Jump, landing (louder the harder you hit), footsteps by distance, and a chime on bunny hops.
 static void movement_sound_events(GameState* s, f32 dt, f32 vup_before, bool grounded_before, u32 chain_before) {
     const PlayerState& p = s->player;
+    u32 ev = s->gameplay.events;
+    auto banner = [&](const char* text) {
+        str_format(s->banner, sizeof(s->banner), "%s", text);
+        s->banner_time = 2.0f;
+    };
+    vec3 head = p.pos + p.up * p.eye;
+    if (ev & EV_SHARD) queue_sound(s, SOUND_PICKUP, head, 0.45f, 1.0f + 0.03f * (f32)(s->gameplay.shards % 8));
+    if (ev & EV_CORE) {
+        queue_sound(s, SOUND_CORE, head, 0.7f, 1.0f);
+        banner("CORE GET!");
+        LOGI("core collected (%u/%u)", s->gameplay.cores, s->gameplay.cores_total);
+    }
+    if (ev & EV_HEALTHUP) {
+        queue_sound(s, SOUND_CORE, head, 0.5f, 1.5f);
+        banner("HEALTH UP: 6 pips");
+    }
+    if (ev & EV_CHECKPOINT) {
+        queue_sound(s, SOUND_CHECKPOINT, head, 0.5f, 1.0f);
+        banner("CHECKPOINT");
+    }
+    if (ev & EV_LAUNCH) queue_sound(s, SOUND_LAUNCH, p.pos, 0.6f, 1.0f);
+    if (ev & EV_HURT) {
+        queue_sound(s, SOUND_HURT, head, 0.6f, 1.0f);
+        banner("OUCH");
+    }
+    if (ev & EV_FELL) {
+        queue_sound(s, SOUND_HURT, head, 0.5f, 0.8f);
+        banner("FELL INTO THE VOID: -1 pip");
+    }
+    if (ev & EV_DOWN) {
+        banner("DOWN! Back to the checkpoint");
+        LOGI("down: health ran out (deaths %u)", s->gameplay.deaths);
+    }
     if (s->dbg.respawned) return;
     if (s->dbg.jumped) queue_sound(s, SOUND_JUMP, p.pos, 0.5f, 0.95f + 0.02f * (f32)(p.jumps % 5));
     if (s->dbg.jumped && s->hop_chain > chain_before && chain_before > 0 && s->last_hop_gain > 0.0f)
@@ -887,6 +928,68 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
     add_test_sounds(s, a, out);
     add_movement_sounds(s, in, out);
 
+    // Gameplay entities (placeholder shapes; the art pass replaces them).
+    {
+        f32 t = (f32)((f64)s->ticks * (f64)s->tick_dt);
+        const GameplayState& g = s->gameplay;
+        for (u32 i = 0; i < MAX_ENTITIES && out->mesh_count + 3 < RENDER_MAX_MESHES; ++i) {
+            if (!g.entities.alive[i]) continue;
+            const Entity& en = g.entities.items[i];
+            quat up_rot = quat_from_to(V3(0, 1, 0), en.dir);
+            DrawMesh* d = &out->meshes[out->mesh_count++];
+            switch (en.type) {
+                case ENT_SHARD: {
+                    quat spin = up_rot * quat_axis_angle(V3(0, 1, 0), t * 2.5f + (f32)i) * quat_axis_angle(V3(1, 0, 0), 0.785f);
+                    d->mesh = MESH_CUBE;
+                    d->model = mat4_trs(en.pos + en.dir * (0.1f * std::sin(t * 3.0f + (f32)i)), spin, V3(0.32f, 0.32f, 0.32f));
+                    d->color = V4(1.6f, 1.3f, 0.3f, 0);  // above 1: it blooms
+                    break;
+                }
+                case ENT_CORE: {
+                    d->mesh = MESH_SPHERE;
+                    vec3 at = en.pos + en.dir * (0.25f * std::sin(t * 1.5f));
+                    d->model = mat4_trs(at, quat_identity(), V3(0.55f, 0.55f, 0.55f));
+                    d->color = V4(2.2f, 1.7f, 0.5f, 0);
+                    DrawMesh* glow = &out->meshes[out->mesh_count++];
+                    glow->mesh = MESH_ATMOSPHERE;
+                    glow->model = mat4_trs(at, quat_identity(), V3(1.1f, 1.1f, 1.1f));
+                    glow->color = V4(1.0f, 0.8f, 0.3f, 2.0f);
+                    break;
+                }
+                case ENT_HEALTHUP: {
+                    d->mesh = MESH_CUBE;
+                    d->model = mat4_trs(en.pos, up_rot * quat_axis_angle(V3(0, 1, 0), t * 1.5f), V3(0.45f, 0.45f, 0.45f));
+                    d->color = V4(1.6f, 0.4f, 0.9f, 0);
+                    break;
+                }
+                case ENT_CHECKPOINT: {
+                    bool active = g.checkpoint_index == (i32)i;
+                    d->mesh = MESH_CUBE;
+                    d->model = mat4_trs(en.pos + en.dir * 0.8f, up_rot, V3(0.12f, 1.6f, 0.12f));
+                    d->color = V4(0.7f, 0.7f, 0.75f, 0);
+                    DrawMesh* flag = &out->meshes[out->mesh_count++];
+                    flag->mesh = MESH_SPHERE;
+                    flag->model = mat4_trs(en.pos + en.dir * 1.7f, quat_identity(), V3(0.28f, 0.28f, 0.28f));
+                    flag->color = active ? V4(0.4f, 2.0f, 0.6f, 0) : V4(0.5f, 0.5f, 0.55f, 0);
+                    break;
+                }
+                case ENT_HAZARD: {
+                    d->mesh = MESH_SPHERE;
+                    f32 pulse = 1.0f + 0.06f * std::sin(t * 6.0f + (f32)i);
+                    d->model = mat4_trs(en.pos, quat_identity(), V3(1, 1, 1) * (en.radius * 0.85f * pulse));
+                    d->color = V4(1.4f, 0.15f, 0.1f, 0);
+                    break;
+                }
+                case ENT_LAUNCHPAD: {
+                    d->mesh = MESH_TORUS;
+                    d->model = mat4_trs(en.pos, up_rot * quat_axis_angle(V3(0, 1, 0), t * 2.0f), V3(1.2f, 1.2f, 1.2f));
+                    d->color = V4(0.4f, 1.4f, 2.0f, 0);
+                    break;
+                }
+                default: out->mesh_count -= 1; break;
+            }
+        }
+    }
     // Debug overlay: contacts and normals of the last tick, ground normal, velocity.
     if (s->overlay) {
         for (u32 i = 0; i < s->dbg.contact_count; ++i) {
@@ -921,6 +1024,24 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
     e->draw_text(cx - cw * 5.0f, cy + lh * 3.0f, sc_col, text);
     str_format(text, sizeof(text), "%s  hop %+.2f  chain %u", state_name(&p), s->last_hop_gain, s->hop_chain);
     e->draw_text(cx - cw * (f32)strlen(text) * 0.5f, cy + lh * 4.2f, V4(0.8f, 0.85f, 0.95f, 0.9f), text);
+    // Gameplay HUD: health pips, shards, cores; and the banner for pickups and hits.
+    {
+        const GameplayState& g = s->gameplay;
+        char pips[16];
+        u32 k = 0;
+        for (u32 i = 0; i < g.max_health && k < sizeof(pips) - 1; ++i) pips[k++] = i < g.health ? '#' : '-';
+        pips[k] = 0;
+        str_format(text, sizeof(text), "HEALTH [%s]   SHARDS %u/%u   CORES %u/%u", pips, g.shards, g.shards_total, g.cores,
+                   g.cores_total);
+        vec4 col = g.health <= 1 ? V4(1, 0.4f, 0.35f, 1) : V4(1, 1, 1, 0.95f);
+        if (g.invulnerable > 0.0f && std::fmod(g.invulnerable, 0.2f) < 0.1f) col.w = 0.35f;
+        e->draw_text(cx - cw * (f32)strlen(text) * 0.5f, in->screen_height - lh * 3.0f, col, text);
+        s->banner_time = maxf(s->banner_time - in->frame_dt, 0.0f);
+        if (s->banner_time > 0.0f && s->banner[0]) {
+            f32 alpha = minf(s->banner_time, 1.0f);
+            e->draw_text(cx - cw * (f32)strlen(s->banner) * 0.5f, cy - lh * 4.0f, V4(1, 0.95f, 0.6f, alpha), s->banner);
+        }
+    }
 
     // HUD text below the engine's lines.
     f32 x = 12.0f * (lh / 16.0f);

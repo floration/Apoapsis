@@ -9,6 +9,7 @@
 
 #include "physics/collision.h"
 #include "physics/gravity.h"
+#include "game/entities.h"
 #include "physics/kinematic.h"
 
 // Tuning, loaded from tuning/movement.cfg. All f32 so the cfg binder can fill it; flags are
@@ -101,7 +102,11 @@ struct SimWorld {
     vec3 spawn_pos;
     f32 spawn_yaw;
     KinSet* kin;               // moving platforms (optional)
+    GameplayState* play;       // health, pickups, checkpoints (optional; part of the deterministic sim)
 };
+
+// Gameplay after the move: pickups, hazards, launch pads (game/entities.cpp).
+void gameplay_step(GameplayState* g, PlayerState* p, const MoveTuning* m, f32 dt);
 
 void player_spawn(PlayerState* s, vec3 pos, f32 yaw, const MoveTuning* m);
 void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const CollWorld* w,

@@ -14,7 +14,7 @@ struct AudioTestRig {
 
 static bool rig_open(AudioTestRig* r) {
     memset(r, 0, sizeof(*r));
-    u64 size = MEGABYTES(2);
+    u64 size = MEGABYTES(8);  // one 1 s table per SoundId
     r->memory = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!r->memory) return false;
     arena_init(&r->arena, r->memory, size);

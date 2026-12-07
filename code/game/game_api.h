@@ -10,7 +10,7 @@
 #include "core/core_math.h"
 #include "core/core_types.h"
 
-#define GAME_API_VERSION 10u
+#define GAME_API_VERSION 11u
 
 // ---------------------------------------------------------------------------------------------
 // Input, sampled once per fixed tick.
@@ -92,6 +92,11 @@ enum SoundId : u32 {
     SOUND_LAND,
     SOUND_STEP,
     SOUND_HOP,      // a successful bunny hop
+    SOUND_PICKUP,   // shard
+    SOUND_CORE,     // core: a bright chord
+    SOUND_HURT,
+    SOUND_LAUNCH,
+    SOUND_CHECKPOINT,
     SOUND_COUNT,
 };
 #define SOUND_FIRST_ONESHOT SOUND_JUMP

@@ -36,8 +36,30 @@ static void add_slab(TestMap* m, vec3 a, vec3 b, vec3 normal, f32 width, f32 thi
     add_box(m, mid - normal * (thick * 0.5f), half, rot, rgb, checker, kind, value);
 }
 
+static void add_entity(TestMap* m, u32 type, vec3 pos, vec3 dir, f32 value = 0.0f) {
+    if (m->entity_count >= MAX_ENTITIES) return;
+    Entity* e = &m->entity_defs[m->entity_count++];
+    e->type = type;
+    e->pos = pos;
+    e->dir = normalize_or(dir, V3(0, 1, 0));
+    e->radius = entity_default_radius(type);
+    e->value = value;
+}
+
+// A ring of shards around a round planet's equator-ish circle.
+static void add_shard_ring(TestMap* m, vec3 center, f32 radius, vec3 axis, u32 n) {
+    vec3 t, b;
+    basis_from_normal(normalize_or(axis, V3(0, 1, 0)), &t, &b);
+    for (u32 i = 0; i < n; ++i) {
+        f32 a = TAU32 * (f32)i / (f32)n;
+        vec3 d = t * std::cos(a) + b * std::sin(a);
+        add_entity(m, ENT_SHARD, center + d * radius, d);
+    }
+}
+
 void test_map_build(TestMap* m, CollWorld* w) {
     m->count = 0;
+    m->entity_count = 0;
     m->has_gravity = false;
     gravity_clear(&m->gravity);
     m->kin.count = 0;
@@ -294,6 +316,21 @@ static void add_kinematic(TestMap* m, CollWorld* w, u32 motion, vec3 center, vec
 
 static void planet_map_extras(TestMap* m, CollWorld* w) {
     GravityWorld* g = &m->gravity;
+    // Gameplay: shards around planet A, a checkpoint on its top, a launch pad toward planet B,
+    // hazards on the cube planet, a core on planet B and a health-up on the pillar.
+    m->entity_count = 0;
+    add_shard_ring(m, V3(0, -8, -34), 11.0f, V3(0, 0, 1), 12);
+    add_entity(m, ENT_CHECKPOINT, V3(0, 2, -34), V3(0, 1, 0));
+    {
+        vec3 n = normalize_or_zero(V3(0.6f, 0.5f, -0.6f));
+        vec3 pad = V3(0, -8, -34) + n * 10.0f;
+        vec3 dir = normalize_or_zero(normalize_or_zero(V3(28, 6, -58) - pad) + n * 0.8f);
+        add_entity(m, ENT_LAUNCHPAD, pad, dir, 26.0f);
+    }
+    add_entity(m, ENT_CORE, V3(28, 13, -58), V3(0, 1, 0));
+    add_entity(m, ENT_HAZARD, V3(-30, 2.8f, -62), V3(0, 1, 0));
+    add_entity(m, ENT_HAZARD, V3(-36.8f, -1, -62), V3(-1, 0, 0));
+    add_entity(m, ENT_HEALTHUP, V3(30.5f, 4, -20), V3(1, 0, 0));
     // On the start area: a spinning disc, a platform sliding sideways and an elevator.
     add_kinematic(m, w, KIN_SPIN, V3(13, -0.5f, 0), V3(4, 0.5f, 4), V3(0, 1, 0), 0, 0, 0.6f, V3(0.9f, 0.4f, 0.4f));
     add_kinematic(m, w, KIN_SLIDE, V3(0, 1.5f, 9), V3(2, 0.25f, 2), V3(1, 0, 0), 8, 6, 0, V3(0.9f, 0.8f, 0.3f));
@@ -384,7 +421,17 @@ bool level_build(const u8* pak, u64 size, TestMap* m, CollWorld* w, char* why, u
                          V3(verts[c].pos[0], verts[c].pos[1], verts[c].pos[2]));
         }
     }
-    u32 kbytes = 0;
+    u32 ebytes = 0;
+    const PakEntity* ents = (const PakEntity*)pak_find(pak, size, PAK_LEVEL_ENTITIES, &ebytes);
+    m->entity_count = 0;
+    for (u32 i = 0; ents && i < ebytes / sizeof(PakEntity) && m->entity_count < MAX_ENTITIES; ++i) {
+        Entity* e = &m->entity_defs[m->entity_count++];
+        e->type = ents[i].type;
+        e->pos = V3(ents[i].pos[0], ents[i].pos[1], ents[i].pos[2]);
+        e->dir = normalize_or(V3(ents[i].dir[0], ents[i].dir[1], ents[i].dir[2]), V3(0, 1, 0));
+        e->radius = ents[i].radius;
+        e->value = ents[i].value;
+    }    u32 kbytes = 0;
     const PakKinematic* kin = (const PakKinematic*)pak_find(pak, size, PAK_LEVEL_KINEMATIC, &kbytes);
     for (u32 i = 0; kin && i < kbytes / sizeof(PakKinematic) && m->kin.count < KIN_MAX_BODIES && m->count < MAP_MAX_BOXES; ++i) {
         const PakKinematic* pk = &kin[i];
