@@ -15,14 +15,17 @@
 
 static const wchar_t* g_shader_files[SHADER_COUNT] = {
     L"mesh.vert.spv", L"mesh.frag.spv", L"line.vert.spv", L"line.frag.spv", L"text.vert.spv", L"text.frag.spv",
+    L"sky.vert.spv",  L"sky.frag.spv",  L"atmo.frag.spv",
 };
 
 struct FrameUniforms {
     mat4 view_proj;
+    mat4 inv_view_proj;
     vec4 camera_pos;
     vec4 sun_dir;
     vec4 sun_color;
     vec4 ambient;
+    vec4 sky_up;
 };
 
 struct MeshPush {
@@ -406,7 +409,7 @@ struct PipelineDesc {
     VkCullModeFlags cull;
     bool depth_test;
     bool depth_write;
-    bool blend;
+    u32 blend;  // 0 none, 1 alpha, 2 additive
 };
 
 static VkPipeline create_pipeline(Renderer* r, const PipelineDesc& d) {
@@ -424,7 +427,7 @@ static VkPipeline create_pipeline(Renderer* r, const PipelineDesc& d) {
         stages[1].pName = "main";
 
         VkPipelineVertexInputStateCreateInfo vertex = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        vertex.vertexBindingDescriptionCount = 1;
+        vertex.vertexBindingDescriptionCount = d.binding ? 1 : 0;
         vertex.pVertexBindingDescriptions = d.binding;
         vertex.vertexAttributeDescriptionCount = d.attribute_count;
         vertex.pVertexAttributeDescriptions = d.attributes;
@@ -455,11 +458,11 @@ static VkPipeline create_pipeline(Renderer* r, const PipelineDesc& d) {
                                     VK_COLOR_COMPONENT_A_BIT;
         if (d.blend) {
             attachment.blendEnable = VK_TRUE;
-            attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-            attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            attachment.srcColorBlendFactor = d.blend == 2 ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA;
+            attachment.dstColorBlendFactor = d.blend == 2 ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
             attachment.colorBlendOp = VK_BLEND_OP_ADD;
             attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-            attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            attachment.dstAlphaBlendFactor = d.blend == 2 ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
             attachment.alphaBlendOp = VK_BLEND_OP_ADD;
         }
         VkPipelineColorBlendStateCreateInfo blend = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
@@ -516,16 +519,24 @@ static bool build_pipelines(Renderer* r) {
     };
 
     PipelineDesc mesh = {L"mesh.vert.spv", L"mesh.frag.spv", &mesh_binding, mesh_attrs, 2,
-                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_CULL_MODE_BACK_BIT, true, true, false};
+                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_CULL_MODE_BACK_BIT, true, true, 0};
     PipelineDesc line = {L"line.vert.spv", L"line.frag.spv", &line_binding, line_attrs, 2,
-                         VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_CULL_MODE_NONE, true, false, true};
+                         VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_CULL_MODE_NONE, true, false, 1};
     PipelineDesc text = {L"text.vert.spv", L"text.frag.spv", &text_binding, text_attrs, 3,
-                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_CULL_MODE_NONE, false, false, true};
+                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_CULL_MODE_NONE, false, false, 1};
+    PipelineDesc sky = {L"sky.vert.spv", L"sky.frag.spv", nullptr, nullptr, 0,
+                        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_CULL_MODE_NONE, true, false, 0};
+    PipelineDesc atmo = {L"mesh.vert.spv", L"atmo.frag.spv", &mesh_binding, mesh_attrs, 2,
+                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_CULL_MODE_BACK_BIT, true, false, 2};
 
     VkPipeline p_mesh = create_pipeline(r, mesh);
     VkPipeline p_line = create_pipeline(r, line);
     VkPipeline p_text = create_pipeline(r, text);
-    if (!p_mesh || !p_line || !p_text) {
+    VkPipeline p_sky = create_pipeline(r, sky);
+    VkPipeline p_atmo = create_pipeline(r, atmo);
+    if (!p_mesh || !p_line || !p_text || !p_sky || !p_atmo) {
+        if (p_sky) vkDestroyPipeline(r->device, p_sky, nullptr);
+        if (p_atmo) vkDestroyPipeline(r->device, p_atmo, nullptr);
         if (p_mesh) vkDestroyPipeline(r->device, p_mesh, nullptr);
         if (p_line) vkDestroyPipeline(r->device, p_line, nullptr);
         if (p_text) vkDestroyPipeline(r->device, p_text, nullptr);
@@ -537,6 +548,10 @@ static bool build_pipelines(Renderer* r) {
     r->mesh_pipeline = p_mesh;
     r->line_pipeline = p_line;
     r->text_pipeline = p_text;
+    if (r->sky_pipeline) vkDestroyPipeline(r->device, r->sky_pipeline, nullptr);
+    if (r->atmo_pipeline) vkDestroyPipeline(r->device, r->atmo_pipeline, nullptr);
+    r->sky_pipeline = p_sky;
+    r->atmo_pipeline = p_atmo;
     return true;
 }
 
@@ -826,6 +841,8 @@ void renderer_shutdown(Renderer* r) {
     if (r->mesh_pipeline) vkDestroyPipeline(r->device, r->mesh_pipeline, nullptr);
     if (r->line_pipeline) vkDestroyPipeline(r->device, r->line_pipeline, nullptr);
     if (r->text_pipeline) vkDestroyPipeline(r->device, r->text_pipeline, nullptr);
+    if (r->sky_pipeline) vkDestroyPipeline(r->device, r->sky_pipeline, nullptr);
+    if (r->atmo_pipeline) vkDestroyPipeline(r->device, r->atmo_pipeline, nullptr);
     if (r->sampler) vkDestroySampler(r->device, r->sampler, nullptr);
     if (r->descriptor_pool) vkDestroyDescriptorPool(r->device, r->descriptor_pool, nullptr);
     if (r->pipeline_layout) vkDestroyPipelineLayout(r->device, r->pipeline_layout, nullptr);
@@ -930,6 +947,8 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
     mat4 proj = mat4_perspective_reverse_z(fov_y, aspect, frame->near_z);
     FrameUniforms u;
     u.view_proj = proj * mat4_view(frame->camera_pos, frame->camera_rot);
+    mat4_inverse(u.view_proj, &u.inv_view_proj);
+    u.sky_up = V4(quat_rotate(frame->camera_basis, V3(0, 1, 0)), 0);
     u.camera_pos = V4(frame->camera_pos, 1);
     u.sun_dir = V4(normalize_or(frame->sun_dir, V3(0, 1, 0)), 0);
     u.sun_color = V4(frame->sun_color, 0);
@@ -994,7 +1013,7 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->mesh_pipeline);
     for (u32 i = 0; i < frame->mesh_count && i < RENDER_MAX_MESHES; ++i) {
         const DrawMesh* d = &frame->meshes[i];
-        if (d->mesh >= MESH_COUNT) continue;
+        if (d->mesh >= MESH_COUNT || d->mesh == MESH_ATMOSPHERE) continue;
         const MeshGpu* m = &r->meshes[d->mesh];
         VkDeviceSize zero = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &m->vertices.buffer, &zero);
@@ -1005,6 +1024,22 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
         vkCmdDrawIndexed(cmd, m->index_count, 1, 0, 0, 0);
     }
 
+    // Sky behind everything, then atmosphere shells added over planets and sky.
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->sky_pipeline);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->atmo_pipeline);
+    for (u32 i = 0; i < frame->mesh_count && i < RENDER_MAX_MESHES; ++i) {
+        const DrawMesh* d = &frame->meshes[i];
+        if (d->mesh != MESH_ATMOSPHERE) continue;
+        const MeshGpu* m = &r->meshes[MESH_SPHERE];
+        VkDeviceSize zero = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &m->vertices.buffer, &zero);
+        vkCmdBindIndexBuffer(cmd, m->indices.buffer, 0, VK_INDEX_TYPE_UINT16);
+        MeshPush push = {d->model, d->color};
+        vkCmdPushConstants(cmd, r->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof(push), &push);
+        vkCmdDrawIndexed(cmd, m->index_count, 1, 0, 0, 0);
+    }
     // Debug lines
     if (line_count) {
         VkDeviceSize zero = 0;

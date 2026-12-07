@@ -11,7 +11,7 @@
 #define MAX_FRAMES_IN_FLIGHT 2
 #define MAX_SWAPCHAIN_IMAGES 8
 #define MAX_TEXTURES 1024
-#define SHADER_COUNT 6
+#define SHADER_COUNT 9
 
 struct FrameResources {
     VkCommandPool pool;
@@ -81,6 +81,8 @@ struct Renderer {
     VkPipeline mesh_pipeline;
     VkPipeline line_pipeline;
     VkPipeline text_pipeline;
+    VkPipeline sky_pipeline;   // full-screen procedural space sky at the far plane
+    VkPipeline atmo_pipeline;  // additive atmosphere shells around planets
     wchar_t shader_dir[MAX_PATH];
     u64 shader_times[SHADER_COUNT];
     u32 shader_reloads;

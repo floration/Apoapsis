@@ -42,6 +42,8 @@ struct SceneTuning {
     f32 sun_intensity;
     f32 ambient_intensity;
     f32 checker;  // multiplier on every surface's checker pattern
+    f32 atmosphere;  // planet atmosphere glow strength (0 = off)
+    f32 atmosphere_scale;  // shell radius / planet radius
 };
 
 struct CameraTuning {
@@ -134,7 +136,7 @@ static const char* build_tag() { return APO_GIT_HASH " " APO_BUILD_CONFIG; }
 // Fallbacks only so the first frame is sane if a tuning file is missing; the real values live
 // in tuning/*.cfg and a warning is logged for any key a file does not set.
 static void set_fallback_tuning(GameState* s) {
-    s->scene = {35, 50, 1.0f, 0.35f, 1.0f};
+    s->scene = {35, 50, 1.0f, 0.35f, 1.0f, 1.2f, 1.12f};
     s->cam = {120, 0.05f, 2.0f, 0.022f, 8, 3, 12, 180, 89};
     MoveTuning& m = s->move;
     m = {};
@@ -257,6 +259,8 @@ static void on_tuning(GameMemory* memory, const char* file, const char* text, u6
             {"sun_yaw_deg", &d->sun_yaw_deg},     {"sun_pitch_deg", &d->sun_pitch_deg},
             {"sun_intensity", &d->sun_intensity}, {"ambient_intensity", &d->ambient_intensity},
             {"checker", &d->checker},
+            {"atmosphere", &d->atmosphere},
+            {"atmosphere_scale", &d->atmosphere_scale},
         };
         apply_tuning(s, file, text, len, b, ARRAY_COUNT(b));
     } else if (strcmp(file, "camera.cfg") == 0) {
@@ -655,6 +659,13 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
         vec4 c = test_map_color(b, &s->move);
         c.w *= sc.checker;
         d->color = c;
+        if (b->mesh == MESH_SPHERE && sc.atmosphere > 0.0f && out->mesh_count < RENDER_MAX_MESHES) {
+            DrawMesh* atmo = &out->meshes[out->mesh_count++];
+            atmo->mesh = MESH_ATMOSPHERE;
+            atmo->model = mat4_trs(b->center, b->rot, b->half * sc.atmosphere_scale);
+            vec3 tint = lerp(V3(b->color.x, b->color.y, b->color.z), V3(0.55f, 0.75f, 1.0f), 0.5f);
+            atmo->color = V4(tint, sc.atmosphere);
+        }
     }
 
     // Debug overlay: contacts and normals of the last tick, ground normal, velocity.
