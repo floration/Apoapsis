@@ -61,6 +61,9 @@ Levels are made in Blender and exported as glTF binary (`.glb`) into `assets_src
 
 - `build\release\level_sim.exe assets\levels\<name>.pak` flies every launch pad with the game's own movement code and reports where each one lands (or that it respawns, keeps flying, or lands back on the pad). `level_sim.exe <pak> tune <pad entity> <target field>` searches for a robust launch (still lands at +/-2 m/s) whose flight is closest to 2.2 s. Garden's pads are tuned this way (`PAD_TUNING` in `make_garden_level.py`).
 
+- Levels play in the order of `assets_src/levels/levels.txt` (the game starts on the first; M steps through the list, then the test maps). Current list: the Waystation hub, then World 1: garden (Garden), garden2 (Thicket), garden3 (Bloom), garden4 (Canopy).
+- New levels use the toolkit `code/tools/blender/apo_level.py` (spheres, box/slab planetoids, log cylinders with line gravity, rings, peanuts, hollow shells with inverted gravity inside, domes, sliders, walls) and are built with `powershell -ExecutionPolicy Bypass -File code\tools\live\build_level.ps1 -Name <name>`: generate, bake, auto-tune every launch pad with level_sim, regenerate, and check (spawn, every pad, every checkpoint). Tuning lives in `code/tools/blender/tuning/`.
+
 ## Live level editing (play_live.bat)
 
 `play_live.bat` starts the game with `--live`: once a second it saves a screenshot of the game's own

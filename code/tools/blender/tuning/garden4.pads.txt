@@ -1,0 +1,5 @@
+# <pad> <pad x y z> <target centre x y z>... in game coordinates (written by apo_level.py)
+PadLandingStone 0.000 0.000 -6.050 0.000 6.000 -26.000
+PadStone0 1.920 8.280 -28.742 14.000 12.000 -46.000
+PadStone1 11.510 14.001 -48.490 -6.000 16.000 -66.000
+PadStoneCrown -5.227 16.925 -69.866 0.000 10.000 -96.000

@@ -33,7 +33,7 @@
 #endif
 
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 13u
+#define GAME_STATE_LAYOUT 15u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {
@@ -154,6 +154,11 @@ struct GameState {
     char banner[64];         // big centre message (CORE GET!, CHECKPOINT...)
     f32 banner_time;
 
+    // Blender levels in play order, from assets/levels/levels.txt (MAP_GARDEN plays entry level_index).
+    char level_names[48][24];
+    u32 level_count;
+    u32 level_index;
+    char level_file[48];   // "levels/<name>.pak" of the current list entry
     u64 level_time;        // asset_time of the loaded level, to reload it when it is re-baked
     f32 level_poll;
 
@@ -299,9 +304,44 @@ static bool load_level(GameState* s, const char* path) {
     return true;
 }
 
+// Reads assets/levels/levels.txt: one level name per line (the .pak name without extension), in
+// play order; '#' starts a comment. Falls back to just "garden".
+static void load_level_list(GameState* s) {
+    s->level_count = 0;
+    u64 cap = 0;
+    u8* buf = scratch_area(g_memory, &cap);
+    u64 size = g_engine->read_asset ? g_engine->read_asset("levels/levels.txt", buf, cap - 1) : 0;
+    buf[size] = 0;
+    for (char* c = (char*)buf; *c && s->level_count < ARRAY_COUNT(s->level_names);) {
+        while (*c == ' ' || *c == '\t' || *c == '\r' || *c == '\n') ++c;
+        char* name = c;
+        u32 n = 0;
+        while (*c && *c != '\n' && *c != '\r' && *c != '#' && *c != ' ' && *c != '\t') ++c, ++n;
+        if (n && n < sizeof(s->level_names[0])) {
+            memcpy(s->level_names[s->level_count], name, n);
+            s->level_names[s->level_count][n] = 0;
+            s->level_count += 1;
+        }
+        while (*c && *c != '\n') ++c;
+    }
+    if (!s->level_count) {
+        str_format(s->level_names[0], sizeof(s->level_names[0]), "garden");
+        s->level_count = 1;
+    }
+    if (s->level_index >= s->level_count) s->level_index = 0;
+}
+
 // Maps that come from Blender (baked .pak files); null for the built-in test maps.
-static const char* level_path(u32 map_id) {
-    return map_id == MAP_ORBIT ? "levels/orbit.pak" : map_id == MAP_GARDEN ? "levels/garden.pak" : map_id == MAP_BOSSES ? "levels/bosses.pak" : nullptr;
+static const char* level_path(GameState* s) {
+    if (s->map_id == MAP_ORBIT) return "levels/orbit.pak";
+    if (s->map_id == MAP_BOSSES) return "levels/bosses.pak";
+    if (s->map_id != MAP_GARDEN) return nullptr;
+    str_format(s->level_file, sizeof(s->level_file), "levels/%s.pak", s->level_names[s->level_index]);
+    return s->level_file;
+}
+
+static const char* current_map_name(GameState* s) {
+    return s->map_id == MAP_GARDEN ? s->level_names[s->level_index] : map_name(s->map_id);
 }
 
 // --- speed challenges: best times file, ghosts ---------------------------------------------------
@@ -401,19 +441,20 @@ static void trials_after_tick(GameState* s, f32 dt) {
 }
 
 static void build_world(GameState* s) {
-    if (s->map_id == MAP_BOSSES && !load_level(s, level_path(MAP_BOSSES))) {
+    if (!s->level_count) load_level_list(s);
+    if (s->map_id == MAP_BOSSES && !load_level(s, level_path(s))) {
         LOGW("falling back to the orbit level");
         s->map_id = MAP_ORBIT;
     }
-    if (s->map_id == MAP_GARDEN && !load_level(s, level_path(MAP_GARDEN))) {
+    if (s->map_id == MAP_GARDEN && !load_level(s, level_path(s))) {
         LOGW("falling back to the orbit level");
         s->map_id = MAP_ORBIT;
     }
-    if (s->map_id == MAP_ORBIT && !load_level(s, level_path(MAP_ORBIT))) {
+    if (s->map_id == MAP_ORBIT && !load_level(s, level_path(s))) {
         LOGW("falling back to the planetoid map");
         s->map_id = MAP_PLANETS;
     }
-    if (!level_path(s->map_id)) map_build(s->map_id, &s->map, &s->world);
+    if (!level_path(s)) map_build(s->map_id, &s->map, &s->world);
     coll_build_bvh(&s->world);
     gameplay_reset(&s->gameplay, s->map.entity_defs, s->map.entity_count, s->map.spawn_pos, s->map.spawn_yaw);
     s->sim.play = &s->gameplay;
@@ -423,7 +464,7 @@ static void build_world(GameState* s) {
     s->sim.spawn_pos = s->map.spawn_pos;
     s->sim.spawn_yaw = s->map.spawn_yaw;
     trials_level_loaded(s);
-    LOGI("map %s: %u pieces, %u collision triangles, %u gravity fields%s", map_name(s->map_id), s->map.count, s->world.count, s->map.has_gravity ? s->map.gravity.count : 0,
+    LOGI("map %s: %u pieces, %u collision triangles, %u gravity fields%s", current_map_name(s), s->map.count, s->world.count, s->map.has_gravity ? s->map.gravity.count : 0,
          s->world.dropped ? " (SOME DROPPED: raise COLL_MAX_TRIS)" : "");
 }
 
@@ -950,12 +991,19 @@ static void tick(GameMemory* memory, const TickInput* in_raw) {
         }
     }
     if (in->key_pressed['M'] && s->mode != MODE_REPLAY) {
-        s->map_id = (s->map_id + 1) % MAP_COUNT;
+        // M: the next level in levels.txt, then the test maps, then back to the first level.
+        load_level_list(s);
+        if (s->map_id == MAP_GARDEN && s->level_index + 1 < s->level_count) {
+            s->level_index += 1;
+        } else {
+            s->map_id = (s->map_id + 1) % MAP_COUNT;
+            s->level_index = 0;
+        }
         build_world(s);
         s->mode = MODE_PLAY;
         spawn_player(s);
         start_recording(s);
-        LOGI("switched to %s", map_name(s->map_id));
+        LOGI("switched to %s", current_map_name(s));
     }
     if (in->key_pressed['N'] && s->mode != MODE_REPLAY) {
         if (s->mode == MODE_NOCLIP) {
@@ -1154,11 +1202,11 @@ static void add_test_sounds(GameState* s, f32 alpha, RenderFrame* out) {
 // Live level editing: when the level's .pak changes on disk (re-exported from Blender and
 // re-baked), reload it in place. The player keeps position and velocity.
 static void poll_level_reload(GameState* s, f32 frame_dt) {
-    if (!level_path(s->map_id) || !g_engine->asset_time || s->mode == MODE_REPLAY) return;
+    if (!level_path(s) || !g_engine->asset_time || s->mode == MODE_REPLAY) return;
     s->level_poll += frame_dt;
     if (s->level_poll < 0.25f) return;
     s->level_poll = 0.0f;
-    u64 t = g_engine->asset_time(level_path(s->map_id));
+    u64 t = g_engine->asset_time(level_path(s));
     if (!t || t == s->level_time) return;
     PlayerState keep = s->player;
     // Keep the run's progress across a live edit: what was collected stays collected, and
@@ -1512,7 +1560,7 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
                "pos %.2f %.2f %.2f  |  %s  |  game.dll load #%u  state %.1f MB  |  tuning %u events, last %s: %s\n"
                "` console  F4 overlay+speed graph  WASD move  Space/wheel jump  Ctrl/C crouch (slide at speed)  E/RMB spin  Q ground pound  R respawn  N noclip  F4 overlay  "
                "F7 save replay  F9 instant replay  Shift+F9 play saved  M switch map",
-               map_name(s->map_id), mode, state_name(&p), speed, s->max_speed, dot(p.vel, p.up), p.jumps, p.respawns, p.pos.x, p.pos.y,
+               current_map_name(s), mode, state_name(&p), speed, s->max_speed, dot(p.vel, p.up), p.jumps, p.respawns, p.pos.x, p.pos.y,
                p.pos.z, rec, s->load_count, (f64)sizeof(GameState) / (1024.0 * 1024.0), s->tuning_events,
                s->last_tuning_file[0] ? s->last_tuning_file : "-", s->last_tuning_status);
     e->draw_text(x, y, V4(0.85f, 0.9f, 1.0f, 1), text);

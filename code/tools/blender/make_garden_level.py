@@ -233,6 +233,61 @@ orient(e, n_home)
 bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=1.4, depth=0.3, location=p_home)
 orient(finish(bpy.context.object, "PadAcornHomeDisc", pad_mat), n_home)
 
+# --- Leaf: a flat floating slab, walkable on both faces ---------------------------------------------
+# Rounded-box gravity on a thin slab makes both faces "down": run off the edge and you curl round
+# to the underside. Reached from the Pond; shards trace the rim.
+LEAF, LH = (-36.0, 66.0, 18.0), (8.0, 5.0, 0.5)  # centre, half size
+leaf_mat = material("Leaf", (0.40, 0.68, 0.30), 0.5)
+bpy.ops.mesh.primitive_cube_add(size=2, location=LEAF)
+leaf = finish(bpy.context.object, "Leaf", leaf_mat)
+leaf.scale = LH
+empty("LeafGravity", LEAF, LH, apo_gravity="box", apo_radius=7.0, apo_strength=24.0, apo_blend=3.0)
+pad("PadPondLeaf", POND, PR, 11, 156, LEAF, speed=30.0, lift=0.6)
+ent("CheckpointLeaf", "checkpoint", Vector(LEAF) + Vector((5.5, -2.5, LH[2] + 1.05)))
+for i in range(8):  # rim shards, half on top and half underneath
+    t = i / 8.0 * 2 * math.pi
+    side = 1 if i % 2 == 0 else -1
+    ent(f"ShardLeaf{i}", "shard", Vector(LEAF) + Vector((6.5 * math.cos(t), 3.8 * math.sin(t), side * (LH[2] + 1.0))))
+ent("HazardLeafUnder", "hazard", Vector(LEAF) + Vector((0, 0, -LH[2] - 0.7)))
+bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=1, radius=0.8, location=Vector(LEAF) + Vector((0, 0, -LH[2] - 0.7)))
+finish(bpy.context.object, "ThornLeafUnder", thorn, collide=False)
+
+# --- Gourd: a peanut-shaped planetoid ---------------------------------------------------------------
+# Two overlapping spheres, each with its own point field: walking over the waist the "down" swings
+# from one lobe to the other. A shard ring sits on the waist.
+GOURD_A, GOURD_B, GR = (-53.0, 30.0, 4.0), (-43.0, 30.0, 4.0), 6.0
+gourd_mat = material("Gourd", (0.85, 0.66, 0.30), 0.5)
+for name, c in (("GourdWest", GOURD_A), ("GourdEast", GOURD_B)):
+    planet(name, c, GR, gourd_mat, grav_radius=15.0, strength=24.0, segments=48)
+waist = (Vector(GOURD_A) + Vector(GOURD_B)) / 2
+wr = math.sqrt(GR * GR - ((Vector(GOURD_B) - Vector(GOURD_A)).length / 2) ** 2)
+for i in range(8):
+    t = i / 8.0 * 2 * math.pi
+    ent(f"ShardGourd{i}", "shard", waist + Vector((0, (wr + 1.0) * math.cos(t), (wr + 1.0) * math.sin(t))))
+# The pad to the Gourd is on the Leaf's underside: the Gourd lies below, so you have to curl
+# round the rim to find it (a launch from the top face would leave the slab's field upward).
+p_leaf_out = Vector(LEAF) + Vector((-5.0, -2.5, -LH[2] - 0.05))
+e = ent("PadLeafGourd", "launchpad", p_leaf_out, apo_speed=30.0)
+orient(e, -UP)
+bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=1.4, depth=0.3, location=p_leaf_out)
+finish(bpy.context.object, "PadLeafGourdDisc", pad_mat)
+ent("CheckpointGourd", "checkpoint", surface(GOURD_A, GR, 60, 90, 1.05)[0])
+pad("PadGourdHome", GOURD_B, GR, -4, -35, MEADOW, speed=30.0, lift=0.6)
+for i, (c, lat, lon) in enumerate([(GOURD_A, 20, 180), (GOURD_A, -50, 120), (GOURD_B, 40, -60)]):
+    tree(f"GourdTree{i}", c, GR, lat, lon, height=3.0)
+
+# --- Enemies (M5): a few walkers patrol the planetoids, a flyer guards the Gourd's waist -----------
+# Placed away from spawns, checkpoints and pads so a first visit is not an ambush.
+ent("WalkerMeadow", "walker", surface(MEADOW, MR, -30, 300, 0.6)[0])
+ent("WalkerPond", "walker", surface(POND, PR, 10, 30, 0.6)[0])
+ent("WalkerOrchard", "walker", Vector(ORCHARD) + Vector((-3.0, -3.5, OH + 0.6)))
+ent("WalkerVine", "walker", (VINE[0] - VR, VINE[1], VINE[2] + VT + 0.6))
+ent("FlyerGourd", "flyer", waist + Vector((0, 0, wr + 4.0)))
+
+# Speed-challenge goal gate (trials): on top of the Gourd's waist, facing along the peanut.
+goal = ent("Goal", "goal", waist + Vector((0, 0, wr + 1.6)), apo_gold=75.0)
+orient(goal, Vector((1, 0, 0)))
+
 # Launch tuning from the game's own movement code (build/release/level_sim.exe <pak> tune <pad> <field>):
 # each pad gets the robust launch (+/-2 m/s still lands) whose flight is closest to 2.2 s. Directions
 # are in game coordinates (Y up). Re-run the tuner after moving a pad or a planet.
@@ -245,6 +300,9 @@ PAD_TUNING = {
     "PadVineHome": (33.0, (0.552, 0.317, -0.771)),
     "PadToAcorn": (43.0, (0.788, -0.616, 0.000)),
     "PadAcornHome": (18.0, (-0.810, 0.587, 0.000)),
+    "PadPondLeaf": (36.0, (-0.895, 0.201, -0.398)),
+    "PadLeafGourd": (37.0, (-0.183, -0.448, 0.875)),
+    "PadGourdHome": (22.0, (0.818, -0.077, 0.570)),
 }
 for name, (speed, d) in PAD_TUNING.items():
     e = bpy.data.objects[name]
