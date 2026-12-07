@@ -29,7 +29,7 @@
 #endif
 
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 12u
+#define GAME_STATE_LAYOUT 13u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {
@@ -61,6 +61,13 @@ struct CameraTuning {
     f32 fly_accel;
     f32 pad_look_deg_per_s;
     f32 pitch_limit_deg;
+    // Comfort and controller options (M6).
+    f32 mouse_invert_y, pad_invert_y;  // 1 inverts
+    f32 pad_look_exponent;             // stick response curve (1 linear, 2 finer aim near centre)
+    f32 fov_kick;                      // extra FOV degrees per m/s above 10 m/s (0 = off)
+    f32 fov_kick_max;
+    f32 gravity_indicator;             // 1 shows a small arrow for which way is down
+    f32 rumble;                        // controller rumble strength 0..1
 };
 
 enum GameMode : u32 {
@@ -104,6 +111,7 @@ struct GameState {
     u32 hop_chain;      // consecutive hops without friction
     u32 landed_tick;
     u32 respawns_seen;
+    f32 fov_now;  // smoothed FOV kick
 
     // Speed challenges: best times, the best run's ghost, and the run being recorded.
     TrialBook trial_book;
@@ -170,7 +178,7 @@ static const char* build_tag() { return APO_GIT_HASH " " APO_BUILD_CONFIG; }
 // in tuning/*.cfg and a warning is logged for any key a file does not set.
 static void set_fallback_tuning(GameState* s) {
     s->scene = {35, 50, 1.0f, 0.35f, 1.0f, 1.2f, 1.12f, 0.08f, 1.0f, 1.0f};
-    s->cam = {120, 0.05f, 2.0f, 0.022f, 8, 3, 12, 180, 89};
+    s->cam = {120, 0.05f, 2.0f, 0.022f, 8, 3, 12, 180, 89, 0, 0, 1.6f, 0, 15, 1, 0.6f};
     MoveTuning& m = s->move;
     m = {};
     m.tick_rate_hz = 1000;
@@ -466,6 +474,13 @@ static void on_tuning(GameMemory* memory, const char* file, const char* text, u6
             {"fly_accel", &c->fly_accel},
             {"pad_look_deg_per_s", &c->pad_look_deg_per_s},
             {"pitch_limit_deg", &c->pitch_limit_deg},
+            {"mouse_invert_y", &c->mouse_invert_y},
+            {"pad_invert_y", &c->pad_invert_y},
+            {"pad_look_exponent", &c->pad_look_exponent},
+            {"fov_kick", &c->fov_kick},
+            {"fov_kick_max", &c->fov_kick_max},
+            {"gravity_indicator", &c->gravity_indicator},
+            {"rumble", &c->rumble},
         };
         apply_tuning(s, file, text, len, b, ARRAY_COUNT(b));
         c->fov_deg = clampf(c->fov_deg, 60.0f, 140.0f);
@@ -546,12 +561,16 @@ static void update_look(GameState* s, const TickInput* in, f32 dt) {
     if (in->mouse_captured) {
         f32 rad_per_count = deg_to_rad(c.mouse_deg_per_count * c.mouse_sensitivity);
         s->look_yaw -= in->mouse_dx * rad_per_count;
-        s->look_pitch -= in->mouse_dy * rad_per_count;
+        s->look_pitch -= in->mouse_dy * rad_per_count * (c.mouse_invert_y > 0.5f ? -1.0f : 1.0f);
     }
     s->pad_yaw_rate = s->pad_pitch_rate = 0.0f;
     if (in->pad.connected) {
-        s->pad_yaw_rate = -in->pad.right_stick.x * deg_to_rad(c.pad_look_deg_per_s);
-        s->pad_pitch_rate = in->pad.right_stick.y * deg_to_rad(c.pad_look_deg_per_s);
+        // Response curve: magnitude^exponent keeps the direction, so small deflections aim finely.
+        vec2 st = in->pad.right_stick;
+        f32 mag = length(st);
+        f32 curved = mag > 0.0f ? std::pow(minf(mag, 1.0f), maxf(c.pad_look_exponent, 0.2f)) / mag : 0.0f;
+        s->pad_yaw_rate = -st.x * curved * deg_to_rad(c.pad_look_deg_per_s);
+        s->pad_pitch_rate = st.y * curved * deg_to_rad(c.pad_look_deg_per_s) * (c.pad_invert_y > 0.5f ? -1.0f : 1.0f);
         s->look_yaw += s->pad_yaw_rate * dt;
         s->look_pitch += s->pad_pitch_rate * dt;
     }
@@ -753,6 +772,8 @@ static void movement_sound_events(GameState* s, f32 dt, f32 vup_before, bool gro
             LOGI("boss defeated: %s", boss_display_name(b->kind));
         }
     }
+    if ((ev & (EV_HURT | EV_FELL)) && g_engine->rumble) g_engine->rumble(0.8f * s->cam.rumble, 0.6f * s->cam.rumble, 0.25f);
+    if ((ev & EV_STOMP) && g_engine->rumble) g_engine->rumble(0.3f * s->cam.rumble, 0.5f * s->cam.rumble, 0.1f);
     if (ev & EV_HURT) {
         queue_sound(s, SOUND_HURT, head, 0.6f, 1.0f);
         banner("OUCH");
@@ -770,7 +791,10 @@ static void movement_sound_events(GameState* s, f32 dt, f32 vup_before, bool gro
     if (s->dbg.spun) queue_sound(s, SOUND_LAUNCH, p.pos + p.up, 0.35f, 2.2f);
     if (s->dbg.wall_jumped) queue_sound(s, SOUND_JUMP, p.pos, 0.55f, 1.25f);
     if (s->dbg.mantled) queue_sound(s, SOUND_STEP, p.pos, 0.5f, 0.8f);
-    if (s->dbg.pound_landed) queue_sound(s, SOUND_LAND, p.pos, 1.0f, 0.7f);
+    if (s->dbg.pound_landed) {
+        queue_sound(s, SOUND_LAND, p.pos, 1.0f, 0.7f);
+        if (g_engine->rumble) g_engine->rumble(0.9f * s->cam.rumble, 0.3f * s->cam.rumble, 0.18f);
+    }
     if (s->dbg.jumped && s->hop_chain > chain_before && chain_before > 0 && s->last_hop_gain > 0.0f)
         queue_sound(s, SOUND_HOP, p.pos + p.up * 1.0f, 0.22f, 1.0f + 0.04f * (f32)(s->hop_chain < 10 ? s->hop_chain : 10));
     if (s->dbg.landed && !grounded_before) {
@@ -778,6 +802,7 @@ static void movement_sound_events(GameState* s, f32 dt, f32 vup_before, bool gro
         if (impact > 1.5f) {
             f32 g = clampf(impact / 14.0f, 0.15f, 1.0f);
             queue_sound(s, SOUND_LAND, p.pos, g, 1.1f - 0.2f * g);
+            if (g > 0.4f && g_engine->rumble) g_engine->rumble(0.5f * g * s->cam.rumble, 0.2f * g * s->cam.rumble, 0.12f);
         }
         s->step_dist = 0.0f;
     }
@@ -1126,7 +1151,14 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
     out->pitch_limit_rad = limit;
     out->camera_rot = out->camera_basis * quat_axis_angle(V3(0, 1, 0), out->camera_yaw) *
                       quat_axis_angle(V3(1, 0, 0), out->camera_pitch);
-    out->fov_x_deg = s->cam.fov_deg;
+    {
+        // Optional speed FOV kick (comfort option, off by default).
+        f32 sp = player_tangent_speed(&s->player);
+        f32 kick = clampf((sp - 10.0f) * s->cam.fov_kick, 0.0f, s->cam.fov_kick_max);
+        s->fov_now += (kick - s->fov_now) * minf(in->frame_dt * 6.0f, 1.0f);
+        out->fov_x_deg = minf(s->cam.fov_deg + s->fov_now, 150.0f);
+        out->look_pitch_sign = s->cam.mouse_invert_y > 0.5f ? -1.0f : 1.0f;
+    }
     out->near_z = s->cam.near_z;
     const SceneTuning& sc = s->scene;
     f32 sy = deg_to_rad(sc.sun_yaw_deg), sp = deg_to_rad(sc.sun_pitch_deg);
@@ -1279,6 +1311,17 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
                 boss_draw_mesh(out, MESH_ATMOSPHERE, gs.pos + gs.up * h, quat_identity(), V3(0.45f, 0.45f, 0.45f), V4(0.4f, 0.9f, 1.0f, 1.6f));
             }
         }
+    }    // Gravity indicator (comfort option): a small arrow low in the view pointing the way down.
+    if (s->cam.gravity_indicator > 0.5f && s->mode != MODE_NOCLIP) {
+        vec3 eye = out->camera_pos;
+        quat view = out->camera_rot;
+        vec3 vf = quat_rotate(view, V3(0, 0, -1)), vr = quat_rotate(view, V3(1, 0, 0)), vu = quat_rotate(view, V3(0, 1, 0));
+        vec3 base = eye + vf * 0.6f + vr * 0.32f - vu * 0.16f;
+        vec3 down = -s->player.up;
+        bool in_void = s->player.void_time > 0.0f;
+        vec4 col = in_void ? V4(1.0f, 0.4f, 0.3f, 0.9f) : V4(0.5f, 0.9f, 1.0f, 0.8f);
+        e->draw_arrow(base - down * 0.035f, base + down * 0.035f, col);
+        e->draw_sphere(base, 0.012f, col);
     }    draw_bosses(s, e, out, (f32)((f64)s->ticks * (f64)s->tick_dt));
 
     // Debug overlay: contacts and normals of the last tick, ground normal, velocity.

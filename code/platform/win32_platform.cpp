@@ -322,11 +322,25 @@ void xinput_init(XInputPads* pads) {
     HMODULE lib = LoadLibraryW(L"xinput1_4.dll");
     if (!lib) lib = LoadLibraryW(L"xinput9_1_0.dll");
     if (lib) pads->get_state = (XInputGetStateFn*)(void*)GetProcAddress(lib, "XInputGetState");
+    if (lib) pads->set_state = (XInputSetStateFn*)(void*)GetProcAddress(lib, "XInputSetState");
     if (!pads->get_state) LOGW("XInput not available; controller support disabled");
+}
+
+void xinput_rumble(XInputPads* pads, f64 now, f32 low, f32 high, f32 seconds) {
+    if (!pads->set_state || pads->active >= 4) return;
+    XINPUT_VIBRATION v = {(WORD)(clampf(low, 0, 1) * 65535.0f), (WORD)(clampf(high, 0, 1) * 65535.0f)};
+    pads->set_state(pads->active, &v);
+    pads->rumble_until = now + seconds;
+    pads->rumbling = true;
 }
 
 void xinput_poll(XInputPads* pads, f64 now, PadState* out) {
     memset(out, 0, sizeof(*out));
+    if (pads->rumbling && now >= pads->rumble_until && pads->set_state && pads->active < 4) {
+        XINPUT_VIBRATION off = {0, 0};
+        pads->set_state(pads->active, &off);
+        pads->rumbling = false;
+    }
     if (!pads->get_state) return;
     XINPUT_STATE state;
     if (pads->active < 4) {

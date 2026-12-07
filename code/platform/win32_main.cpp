@@ -416,6 +416,11 @@ static void autobake_poll(f64 now) {
     }
 }
 
+static XInputPads* g_pads;
+static void api_rumble(f32 low, f32 high, f32 seconds) {
+    if (g_pads) xinput_rumble(g_pads, now_seconds(), low, high, seconds);
+}
+
 static u32 api_create_mesh(const char* key, const f32* vertices, u32 vertex_count, const u32* indices, u32 index_count) {
     return g_renderer ? renderer_create_mesh(g_renderer, key, vertices, vertex_count, indices, index_count) : MESH_INVALID;
 }
@@ -729,6 +734,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     engine.read_asset = api_read_asset;
     engine.create_mesh = api_create_mesh;
     engine.asset_time = api_asset_time;
+    engine.rumble = api_rumble;
     wsprintfW(g_autobake.src_dir, L"%s\\assets_src\\levels", paths.root);
     wsprintfW(g_autobake.dst_dir, L"%s\\assets\\levels", paths.root);
     wsprintfW(g_autobake.baker, L"%s\\bake.exe", paths.exe_dir);
@@ -756,6 +762,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
 
     XInputPads pads;
     xinput_init(&pads);
+    g_pads = &pads;
     FixedClock clock;
     fixed_clock_init(&clock, g_engine_tuning.tick_hz, max_ticks_for(g_engine_tuning));
     g_engine_tuning.changed = false;
@@ -895,7 +902,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
         f32 yaw = render_frame->camera_yaw, pitch = render_frame->camera_pitch;
         if (render_frame->look_rad_per_count > 0.0f && window.mouse_captured) {
             yaw -= input.mouse_dx * render_frame->look_rad_per_count;
-            pitch = clampf(pitch - input.mouse_dy * render_frame->look_rad_per_count, -render_frame->pitch_limit_rad,
+            f32 sign = render_frame->look_pitch_sign < 0.0f ? -1.0f : 1.0f;
+            pitch = clampf(pitch - sign * input.mouse_dy * render_frame->look_rad_per_count, -render_frame->pitch_limit_rad,
                            render_frame->pitch_limit_rad);
         }
         if (game.dll)
