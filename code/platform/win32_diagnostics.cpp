@@ -68,6 +68,7 @@ struct PerfWindow {
     f64 motion_sum_ms, motion_max_ms;  // age of the oldest new mouse report when the aim was latched
     u32 motion_frames;
     f64 submit_sum_ms;                  // latch -> vkQueuePresentKHR returned
+    f64 begin_max_ms;                   // longest GPU-fence + acquire wait
 };
 
 static void perf_reset(PerfWindow* p, f64 now, u64 dropped) {

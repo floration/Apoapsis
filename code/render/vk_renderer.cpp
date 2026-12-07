@@ -318,9 +318,9 @@ static bool create_swapchain(Renderer* r, u32 width, u32 height) {
     for (u32 i = 0; i < mode_count; ++i)
         if (modes[i] == r->wanted_present_mode) present = r->wanted_present_mode;
 
-    // Fewest images that work: every extra image is a frame that can sit queued behind the one
-    // being shown, which is latency. Mailbox needs a third image to have something to replace.
-    u32 image_count = present == VK_PRESENT_MODE_MAILBOX_KHR ? 3 : 2;
+    // Three images so the CPU can acquire the next one while the GPU still draws the last (the pacer,
+    // not the swapchain, keeps frames from queueing). Mailbox would need three too.
+    u32 image_count = 3;
     if (image_count < caps.minImageCount) image_count = caps.minImageCount;
     if (caps.maxImageCount && image_count > caps.maxImageCount) image_count = caps.maxImageCount;
     if (image_count > MAX_SWAPCHAIN_IMAGES) image_count = MAX_SWAPCHAIN_IMAGES;
@@ -720,7 +720,7 @@ bool renderer_init(Renderer* r, Arena* permanent, HINSTANCE instance, HWND hwnd,
                    const wchar_t* shader_dir, u32 max_line_vertices, u32 max_text_vertices) {
     memset(r, 0, sizeof(*r));
     r->wanted_present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-    r->frames_in_flight = 1;
+    r->frames_in_flight = 2;  // two slots; the frame pacer decides how far the CPU may run ahead
     r->line_capacity = max_line_vertices;
     r->text_capacity = max_text_vertices;
     lstrcpynW(r->shader_dir, shader_dir, MAX_PATH);
@@ -798,21 +798,11 @@ void renderer_shutdown(Renderer* r) {
     LOGI("Renderer shut down (validation: %ld errors, %ld warnings)", r->validation_errors, r->validation_warnings);
 }
 
-void renderer_cycle_present_mode(Renderer* r) {
-    r->wanted_present_mode = r->wanted_present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? VK_PRESENT_MODE_FIFO_KHR
-                             : r->wanted_present_mode == VK_PRESENT_MODE_FIFO_KHR   ? VK_PRESENT_MODE_MAILBOX_KHR
-                                                                                     : VK_PRESENT_MODE_IMMEDIATE_KHR;
-    r->swapchain_dirty = true;
-}
-
 void renderer_set_frames_in_flight(Renderer* r, u32 count) {
     if (count < 1) count = 1;
     if (count > MAX_FRAMES_IN_FLIGHT) count = MAX_FRAMES_IN_FLIGHT;
     if (count == r->frames_in_flight) return;
-    if (r->frame_open) {
-        r->pending_frames_in_flight = count;  // applied after this frame is presented
-        return;
-    }
+    if (r->frame_open || r->present_pending) return;
     // Drain the GPU so every frame slot's fence and staging space is free before re-slotting.
     vkDeviceWaitIdle(r->device);
     for (u32 i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) ring_retire_frame(&r->uploader.ring, i);
@@ -1012,6 +1002,18 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
     if (submitted != VK_SUCCESS) LOGE("vkQueueSubmit2 failed (%d)", (int)submitted);
     ring_end_frame(&r->uploader.ring, r->frame_slot);
 
+    r->last_submitted_slot = r->frame_slot;
+    r->has_submitted = true;
+    r->present_image = image_index;
+    r->present_pending = true;
+    r->frame_slot = (r->frame_slot + 1) % r->frames_in_flight;
+    r->frame_number += 1;
+}
+
+void renderer_present(Renderer* r) {
+    if (!r->present_pending) return;
+    r->present_pending = false;
+    u32 image_index = r->present_image;
     VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     present.waitSemaphoreCount = 1;
     present.pWaitSemaphores = &r->render_done[image_index];
@@ -1023,12 +1025,17 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
         r->swapchain_dirty = true;
     else if (presented != VK_SUCCESS)
         LOGE("vkQueuePresentKHR failed (%d)", (int)presented);
+}
 
-    r->frame_slot = (r->frame_slot + 1) % r->frames_in_flight;
-    r->frame_number += 1;
-    if (r->pending_frames_in_flight) {
-        u32 count = r->pending_frames_in_flight;
-        r->pending_frames_in_flight = 0;
-        renderer_set_frames_in_flight(r, count);
-    }
+bool renderer_slot_done(Renderer* r, u32 slot) {
+    return vkGetFenceStatus(r->device, r->frames[slot % MAX_FRAMES_IN_FLIGHT].fence) == VK_SUCCESS;
+}
+
+void renderer_wait_slot(Renderer* r, u32 slot) {
+    vkWaitForFences(r->device, 1, &r->frames[slot % MAX_FRAMES_IN_FLIGHT].fence, VK_TRUE, UINT64_MAX);
+}
+
+void renderer_wait_last_frame(Renderer* r) {
+    if (!r->has_submitted) return;
+    vkWaitForFences(r->device, 1, &r->frames[r->last_submitted_slot].fence, VK_TRUE, UINT64_MAX);
 }

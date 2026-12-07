@@ -50,9 +50,12 @@ struct Renderer {
     VkImage images[MAX_SWAPCHAIN_IMAGES];
     VkImageView image_views[MAX_SWAPCHAIN_IMAGES];
     VkSemaphore render_done[MAX_SWAPCHAIN_IMAGES];
-    VkPresentModeKHR wanted_present_mode;  // IMMEDIATE by default (lowest latency, may tear)
-    u32 pending_frames_in_flight;           // F3 pressed mid-frame
-    u32 frames_in_flight;                  // 1 by default: the CPU never runs ahead of the GPU
+    VkPresentModeKHR wanted_present_mode;  // always IMMEDIATE; tear-free flips come from Latent Sync pacing
+    u32 last_submitted_slot;
+    bool has_submitted;
+    bool present_pending;
+    u32 present_image;
+    u32 frames_in_flight;                  // frame slots (2); queue depth is decided by the frame pacer
     bool swapchain_dirty;
     bool frame_open;  // begin_frame succeeded and draw_frame has not run yet
     bool acquire_suboptimal;
@@ -96,8 +99,6 @@ bool renderer_init(Renderer* r, Arena* permanent, HINSTANCE instance, HWND hwnd,
 void renderer_shutdown(Renderer* r);
 
 bool renderer_upload_font(Renderer* r, const FontAtlas* font);
-// Cycles IMMEDIATE -> FIFO (vsync) -> MAILBOX.
-void renderer_cycle_present_mode(Renderer* r);
 void renderer_set_frames_in_flight(Renderer* r, u32 count);
 void renderer_mark_resized(Renderer* r);
 // Recompiled SPIR-V on disk is picked up here (pipelines rebuilt; old ones kept on failure).
@@ -107,7 +108,14 @@ void renderer_check_shader_reload(Renderer* r);
 // Call it BEFORE reading input, so the wait never ages the aim. Returns false when nothing can be
 // drawn this frame (minimised, or the swapchain is being recreated).
 bool renderer_begin_frame(Renderer* r, u32 width, u32 height);
-// Records, submits and presents. Does nothing unless renderer_begin_frame returned true.
+// Records and submits. Does nothing unless renderer_begin_frame returned true.
 void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw* dd);
+// Presents the frame submitted by renderer_draw_frame (immediate flip). Split from the submit so
+// Latent Sync can hold the finished frame until the vertical blank.
+void renderer_present(Renderer* r);
+// Fences: the most recently submitted frame, or a given frame slot.
+void renderer_wait_last_frame(Renderer* r);
+bool renderer_slot_done(Renderer* r, u32 slot);
+void renderer_wait_slot(Renderer* r, u32 slot);
 
 const char* renderer_present_mode_name(VkPresentModeKHR mode);

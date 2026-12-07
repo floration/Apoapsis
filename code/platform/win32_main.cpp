@@ -37,9 +37,12 @@
 struct EngineTuning {
     f32 tick_hz;         // fixed simulation rate
     f32 max_catchup_ms;  // most simulated time one frame may run; the rest is dropped (no spiral of death)
+    f32 tearless;        // 0 = TEARING (ultra pacing), 1 = TEARLESS (latent sync)
+    f32 latent_safety_us;
+    f32 tear_line_offset_us;
     bool changed;
 };
-static EngineTuning g_engine_tuning = {1000.0f, 50.0f, false};
+static EngineTuning g_engine_tuning = {1000.0f, 50.0f, 0.0f, 100.0f, 0.0f, false};
 
 static u32 max_ticks_for(const EngineTuning& t) {
     f64 n = (f64)t.max_catchup_ms * 0.001 * (f64)t.tick_hz;
@@ -191,6 +194,17 @@ static void log_close() {
 }
 
 #include "platform/win32_diagnostics.cpp"
+#include "platform/win32_pacing.cpp"
+
+static FramePacer g_pacer;
+
+static void pacer_apply_tuning(const EngineTuning& t) {
+    PresentSync mode = t.tearless >= 0.5f ? SYNC_TEARLESS : SYNC_TEARING;
+    if (mode != g_pacer.mode) pacer_reset(&g_pacer);
+    g_pacer.mode = mode;
+    g_pacer.latent_safety = (f64)t.latent_safety_us * 1e-6;
+    g_pacer.tear_offset = (f64)t.tear_line_offset_us * 1e-6;
+}
 
 // ---------------------------------------------------------------------------------------------
 // Headless tests
@@ -324,13 +338,18 @@ static void forward_tuning(void* user, const char* file, const char* text, u64 l
     f->last_time = now_seconds();
     if (strcmp(file, "engine.cfg") == 0) {
         EngineTuning t = g_engine_tuning;
-        CfgBinding b[] = {{"tick_hz", &t.tick_hz}, {"max_catchup_ms", &t.max_catchup_ms}};
+        CfgBinding b[] = {{"tick_hz", &t.tick_hz},
+                          {"max_catchup_ms", &t.max_catchup_ms},
+                          {"tearless", &t.tearless},
+                          {"latent_safety_us", &t.latent_safety_us},
+                          {"tear_line_offset_us", &t.tear_line_offset_us}};
         CfgApplyResult r = cfg_apply(text, length, b, ARRAY_COUNT(b));
         if (r.first_problem[0]) LOGW("tuning engine.cfg: %s", r.first_problem);
         t.tick_hz = clampf(t.tick_hz, 10.0f, 8000.0f);
         t.max_catchup_ms = clampf(t.max_catchup_ms, 1.0f, 250.0f);
         t.changed = t.tick_hz != g_engine_tuning.tick_hz || t.max_catchup_ms != g_engine_tuning.max_catchup_ms;
         g_engine_tuning = t;
+        pacer_apply_tuning(t);
         LOGI("tuning engine.cfg: tick %.0f Hz, catch-up limit %.0f ms (%u ticks per frame)", t.tick_hz, t.max_catchup_ms,
              max_ticks_for(t));
         return;  // engine-only file
@@ -363,10 +382,24 @@ static void draw_engine_hud(f32* y_out, const Renderer* r, const FixedClock* clo
                (unsigned long long)clock->dropped_ticks, paused ? "  PAUSED" : "", load_test ? "  LOAD TEST" : "");
     dd_text(&g_dd, x, y, white, line);
     y += lh;
-    str_format(line, sizeof(line), "%s  |  %s, %u images, %u in flight  %ux MSAA  |  %ux%u  |  GPU memory %.1f / %.1f MB",
-               r->phys_props.deviceName, renderer_present_mode_name(r->present_mode), r->image_count, r->frames_in_flight,
+    str_format(line, sizeof(line), "%s  |  %ux MSAA  |  %ux%u  |  GPU memory %.1f / %.1f MB", r->phys_props.deviceName,
                (u32)r->samples, r->extent.width, r->extent.height,
                mem->bytes_used / (1024.0 * 1024.0), mem->bytes_reserved / (1024.0 * 1024.0));
+    dd_text(&g_dd, x, y, grey, line);
+    y += lh;
+    if (g_pacer.mode == SYNC_TEARLESS) {
+        if (g_pacer.clock.ok)
+            str_format(line, sizeof(line), "Present: %s  |  lead %.2f ms + %.0f us safety  |  %.0f Hz  |  missed blanks %u",
+                       pacer_mode_name(&g_pacer), latent_lead(&g_pacer.lead) * 1000.0, g_pacer.latent_safety * 1e6,
+                       1.0 / g_pacer.clock.refresh, g_pacer.missed_blanks);
+        else
+            str_format(line, sizeof(line), "Present: %s  |  scan-line clock unavailable, flipping unsynced",
+                       pacer_mode_name(&g_pacer));
+    } else {
+        str_format(line, sizeof(line), "Present: %s  |  GPU %.3f ms  CPU %.3f ms  margin %.0f us",
+                   pacer_mode_name(&g_pacer), g_pacer.ultra.gpu * 1000.0, g_pacer.ultra.cpu * 1000.0,
+                   g_pacer.ultra.margin.margin * 1e6);
+    }
     dd_text(&g_dd, x, y, grey, line);
     y += lh;
 
@@ -397,7 +430,7 @@ static void draw_engine_hud(f32* y_out, const Renderer* r, const FixedClock* clo
     dd_text(&g_dd, x, y, game->dll ? grey : red, line);
     y += lh;
     dd_text(&g_dd, x, y, grey,
-            "F2 present mode  F3 frames in flight  F5 pause  F6 step tick  F8 load test  F11/Alt+Enter fullscreen  Esc release mouse");
+            "F2 tearing / tearless  F5 pause  F6 step tick  F8 load test  F11/Alt+Enter fullscreen  Esc release mouse");
     y += lh;
 
     // Recent warnings / errors, newest last, along the bottom.
@@ -431,6 +464,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     // Every launch writes logs\session_<date>_<time>.log and logs\latest.log.
     log_open(paths.logs, true);
     install_crash_handler();
+    pacer_reset(&g_pacer);
+    pacer_apply_tuning(g_engine_tuning);
     log_system_info(paths.exe_dir, cmdline);
     timeBeginPeriod(1);
     HANDLE test_thread = CreateThread(nullptr, 0, test_thread_proc, &g_tests, 0, nullptr);
@@ -535,7 +570,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     while (!window.quit_requested) {
         // 1. Wait for the GPU and acquire an image FIRST: waiting here costs no latency because
         //    nothing has been read yet. Everything after this is on the input-to-screen path.
+        if (window.width && window.height) pacer_before_frame(&g_pacer, renderer, window.hwnd);
+        f64 begin_start = now_seconds();
         bool drawing = renderer_begin_frame(renderer, window.width, window.height);
+        if ((now_seconds() - begin_start) * 1000.0 > perf.begin_max_ms) perf.begin_max_ms = (now_seconds() - begin_start) * 1000.0;
         win32_window_pump(&window);
 
         // Run the game thread above normal priority while focused (Quark "PRIORITIZE GAME").
@@ -547,9 +585,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
         // Engine hotkeys (read from the same accumulator the game uses, without consuming it).
         if (input.frame_pressed[VK_ESCAPE]) win32_set_mouse_capture(&window, false);
         if (input.frame_pressed[VK_F11]) win32_toggle_fullscreen(&window);
-        if (input.frame_pressed[VK_F2]) renderer_cycle_present_mode(renderer);
-        if (input.frame_pressed[VK_F3]) renderer_set_frames_in_flight(renderer, renderer->frames_in_flight == 1 ? 2 : 1);
-        if (input.frame_pressed[VK_F5]) {
+        if (input.frame_pressed[VK_F2]) {
+            g_engine_tuning.tearless = g_engine_tuning.tearless >= 0.5f ? 0.0f : 1.0f;
+            pacer_apply_tuning(g_engine_tuning);
+            LOGI("present: %s", pacer_mode_name(&g_pacer));
+        }        if (input.frame_pressed[VK_F5]) {
             paused = !paused;
             LOGI("simulation %s at tick %llu", paused ? "paused" : "resumed", (unsigned long long)tick_index);
         }
@@ -653,6 +693,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
             LARGE_INTEGER submitted;
             QueryPerformanceCounter(&submitted);
             perf_submit(&perf, (f64)(submitted.QuadPart - latch_qpc.QuadPart) * 1000.0 / (f64)g_qpc_freq.QuadPart);
+            pacer_after_submit(&g_pacer, renderer);
         }
         if (window.width == 0 || window.height == 0) Sleep(10);  // minimised
         if (load_test) Sleep(60);                                 // simulate a heavy frame
@@ -663,17 +704,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
         if (now - perf.start >= PERF_LOG_SECONDS) {
             f64 span = now - perf.start;
             LOGI("perf: %.0f fps avg | frame ms avg %.3f min %.3f max %.3f | hitches >8ms %u >16ms %u >33ms %u | "
-                 "ticks %u (%.1f/s) dropped %llu | %s, %u image(s), %u frame(s) in flight | gpu mem %.1f/%.1f MB | "
+                 "ticks %u (%.1f/s) dropped %llu | %s (ultra gpu %.3f cpu %.3f margin %.0fus; latent lead %.3f ms, missed %u, unsynced %u, max read->submit %.3f submit->gpu done %.3f, begin max %.3f ms) | gpu mem %.1f/%.1f MB | "
                  "debug lines %u text verts %u%s | input: oldest new motion at latch avg %.3f ms max %.3f ms (%u frames), latch to present call avg %.3f ms",
                  perf.frames / span, perf.sum_ms / (perf.frames ? perf.frames : 1), perf.min_ms, perf.max_ms,
                  perf.over_8ms, perf.over_16ms, perf.over_33ms, perf.ticks, perf.ticks / span,
                  (unsigned long long)(clock.dropped_ticks - perf.dropped_at_start),
-                 renderer_present_mode_name(renderer->present_mode), renderer->image_count, renderer->frames_in_flight,
+                 pacer_mode_name(&g_pacer), g_pacer.ultra.gpu * 1000.0, g_pacer.ultra.cpu * 1000.0,
+                 g_pacer.ultra.margin.margin * 1e6, latent_lead(&g_pacer.lead) * 1000.0, g_pacer.missed_blanks,
+                 g_pacer.unsynced_frames, g_pacer.max_read_to_submit * 1000.0, g_pacer.max_submit_to_done * 1000.0,
+                 perf.begin_max_ms,
                  renderer->mem.bytes_used / (1024.0 * 1024.0), renderer->mem.bytes_reserved / (1024.0 * 1024.0),
                  g_dd.line_count, g_dd.text_count, g_dd.dropped ? " (debug draw OVERFLOW)" : "",
                  perf.motion_frames ? perf.motion_sum_ms / perf.motion_frames : 0.0, perf.motion_max_ms, perf.motion_frames,
                  perf.frames ? perf.submit_sum_ms / perf.frames : 0.0);
             perf_reset(&perf, now, clock.dropped_ticks);
+            g_pacer.max_read_to_submit = g_pacer.max_submit_to_done = 0.0;
         }
 
         // Hot reload checks.
@@ -691,6 +736,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     LOGI("Shutting down (window closed after %.1f s, %llu frames, %llu ticks)", now_seconds() - session_start,
          (unsigned long long)frame_count, (unsigned long long)tick_index);
     raw_mouse_stop(&raw_mouse);
+    scanline_close(&g_pacer.clock);
+    if (g_wait_timer) CloseHandle(g_wait_timer);
     window.raw_mouse = nullptr;
     renderer_shutdown(renderer);
     game_module_unload(&game);

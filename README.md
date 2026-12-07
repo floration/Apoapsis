@@ -37,7 +37,6 @@ Every build also runs the headless test suite (`apoapsis.exe --test`), and every
 | Shift / left stick click | fly faster |
 | F11 or Alt+Enter | borderless fullscreen |
 | F2 | cycle present mode: IMMEDIATE (default, uncapped, lowest latency, may tear) / FIFO (vsync) / MAILBOX |
-| F3 | frames in flight: 1 (default, lowest latency) or 2 (more throughput, one frame more latency) |
 | F5, F6 | pause the simulation, step one tick (1 ms) |
 | F8 | load test: adds 60 ms per frame to show the tick loop never spirals |
 
@@ -45,7 +44,7 @@ The simulation runs fixed 1 ms ticks (1000 Hz). `tuning/engine.cfg` sets the rat
 
 ## Latency
 
-The frame loop follows the ideas in the owner's Quark latency report: the CPU waits for the GPU *before* reading input (never after), the mouse is summed by a TIME_CRITICAL raw-input thread, and the camera aim is latched from the newest mouse counts right before the view is recorded (so look is not held back by the 128 Hz tick or by interpolation). Defaults: IMMEDIATE present, 2 swapchain images, 1 frame in flight, process ABOVE_NORMAL and game thread HIGHEST while focused. The perf lines in the log report how old the oldest new mouse report was when the aim was latched.
+The frame loop follows the ideas in the owner's Quark latency report: the CPU waits for the GPU *before* reading input (never after), the mouse is summed by a TIME_CRITICAL raw-input thread, and the camera aim is latched from the newest mouse counts right before the view is recorded (so look is not held back by the 128 Hz tick or by interpolation). There are two present modes, both immediate flips with 3 swapchain images and the queue depth decided by the pacer: TEARING runs ULTRA pacing (input read scheduled so the frame reaches the GPU just as it goes idle, with a learnt safety margin), and TEARLESS runs LATENT SYNC (input read one learnt lead before the next vertical blank, read from `D3DKMTGetScanLine`, and the finished frame flipped inside the blank). The process runs ABOVE_NORMAL and the game thread HIGHEST while focused. The perf lines in the log report how old the oldest new mouse report was when the aim was latched.
 
 ## Logs
 
