@@ -137,7 +137,31 @@ static void test_audio_finite_output(TestContext* t) {
     VirtualFree(r, 0, MEM_RELEASE);
 }
 
+// One-shot sounds fit their table and play exactly once: after their length the mixer is silent
+// even while the emitter is still in the scene (the Core chime used to loop).
+static void test_audio_oneshots_end(TestContext* t) {
+    static AudioTestRig r;
+    TEST_CHECK(t, rig_open(&r));
+    for (u32 s = SOUND_FIRST_ONESHOT; s < SOUND_COUNT; ++s) {
+        TEST_CHECK(t, r.mixer->lengths[s] > 0 && r.mixer->lengths[s] <= AUDIO_SOUND_FRAMES);
+        rig_one(&r, V3(2, 0, 0), s);
+        r.scene.emitters[0].id = 100 + s;
+        u32 blocks = AUDIO_SOUND_FRAMES / AUDIO_BLOCK_FRAMES + 40;  // longer than a whole table
+        f64 tail = 0.0;
+        for (u32 b = 0; b < blocks; ++b) {
+            audio_mixer_render(r.mixer, &r.scene, r.out, AUDIO_BLOCK_FRAMES);
+            if (b >= blocks - 20)
+                for (u32 i = 0; i < AUDIO_BLOCK_FRAMES * 2; ++i) tail += (f64)r.out[i] * r.out[i];
+        }
+        TEST_CHECK(t, tail < 1e-9);
+        r.scene.emitter_count = 0;
+        audio_mixer_render(r.mixer, &r.scene, r.out, AUDIO_BLOCK_FRAMES);
+    }
+    rig_close(&r);
+}
+
 static const TestCase g_audio_tests[] = {
+    {"audio_oneshots_end", test_audio_oneshots_end},
     {"audio_hrtf_direction", test_audio_hrtf_direction},
     {"audio_doppler", test_audio_doppler},
     {"audio_finite_output", test_audio_finite_output},

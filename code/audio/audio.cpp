@@ -130,7 +130,8 @@ static u32 synth_movement(u32 id, f32* out) {
         const f32* notes = id == SOUND_PICKUP ? shard : id == SOUND_CORE ? core : check;
         u32 count = id == SOUND_CORE ? 4 : 2;
         f32 gap = id == SOUND_PICKUP ? 0.05f : id == SOUND_CORE ? 0.09f : 0.12f;
-        len = (u32)((gap * (f32)count + (id == SOUND_CORE ? 0.9f : 0.35f)) * sr);
+        len = (u32)((gap * (f32)count + (id == SOUND_CORE ? 0.6f : 0.35f)) * sr);
+        if (len > AUDIO_SOUND_FRAMES) len = AUDIO_SOUND_FRAMES;  // one-shots must end inside the 1 s table
         for (u32 n = 0; n < count; ++n) {
             u32 start = (u32)(gap * (f32)n * sr);
             for (u32 i = start; i < len; ++i) {
@@ -214,7 +215,7 @@ static void read_sound(AudioMixer* m, AudioVoiceSlot* v, f32 r0, f32 r1, u32 fra
     f64 phase = v->phase;
     f32 step = frames ? (r1 - r0) / (f32)frames : 0.0f;
     for (u32 i = 0; i < frames; ++i) {
-        if (v->oneshot && (v->finished || phase >= (f64)m->lengths[v->sound])) {
+        if (v->oneshot && (v->finished || phase >= (f64)m->lengths[v->sound] || phase < v->phase)) {  // ended, or wrapped
             v->finished = true;
             m->mono[i] = 0.0f;
             continue;
