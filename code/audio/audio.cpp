@@ -67,13 +67,87 @@ static void synth_sound(u32 id, f32* out) {
     for (u32 i = 0; i < AUDIO_SOUND_FRAMES; ++i) out[i] *= norm;
 }
 
+// Movement sounds (M3, procedural like everything else for now). Returns the audible length.
+static u32 synth_movement(u32 id, f32* out) {
+    const f32 sr = (f32)AUDIO_SAMPLE_RATE;
+    u32 noise = 0x2468ACE1u + id * 0x9E3779B9u;
+    auto rnd = [&]() {
+        noise = noise * 1664525u + 1013904223u;
+        return (f32)(noise >> 8) / 8388608.0f - 1.0f;
+    };
+    for (u32 i = 0; i < AUDIO_SOUND_FRAMES; ++i) out[i] = 0.0f;
+    u32 len = AUDIO_SOUND_FRAMES;
+    if (id == SOUND_WIND || id == SOUND_SLIDE) {
+        // Filtered noise, crossfaded over its last 0.15 s into its start so the 1 s table loops cleanly.
+        const u32 fade = AUDIO_SAMPLE_RATE * 15 / 100;
+        static f32 tmp[AUDIO_SOUND_FRAMES + AUDIO_SAMPLE_RATE];
+        f32 lp = 0.0f, lp2 = 0.0f;
+        for (u32 i = 0; i < AUDIO_SOUND_FRAMES + fade; ++i) {
+            f32 t = (f32)i / sr;
+            f32 k = id == SOUND_WIND ? 0.02f + 0.04f * (0.5f + 0.5f * std::sin(t * 6.2831853f * 2.0f))
+                                     : 0.3f + 0.15f * std::sin(t * 6.2831853f * 7.0f);
+            lp += (rnd() - lp) * k;
+            lp2 += (lp - lp2) * k;
+            tmp[i] = id == SOUND_WIND ? lp2 : (lp - lp2);  // wind: low rumble, slide: brighter scrape
+        }
+        for (u32 i = 0; i < AUDIO_SOUND_FRAMES; ++i) out[i] = tmp[i];
+        for (u32 i = 0; i < fade; ++i) {
+            f32 w = (f32)i / (f32)fade;
+            out[i] = tmp[AUDIO_SOUND_FRAMES + i] * (1.0f - w) + tmp[i] * w;
+        }
+    } else if (id == SOUND_JUMP) {
+        len = AUDIO_SAMPLE_RATE * 14 / 100;
+        f32 phase = 0.0f;
+        for (u32 i = 0; i < len; ++i) {
+            f32 t = (f32)i / sr;
+            phase += 6.2831853f * (260.0f + 520.0f * t / 0.14f) / sr;
+            out[i] = (std::sin(phase) * 0.55f + rnd() * 0.08f) * std::exp(-t * 22.0f) * minf(t * 400.0f, 1.0f);
+        }
+    } else if (id == SOUND_LAND) {
+        len = AUDIO_SAMPLE_RATE * 22 / 100;
+        f32 phase = 0.0f, lp = 0.0f;
+        for (u32 i = 0; i < len; ++i) {
+            f32 t = (f32)i / sr;
+            phase += 6.2831853f * (95.0f * std::exp(-t * 6.0f) + 40.0f) / sr;
+            lp += (rnd() - lp) * 0.08f;
+            out[i] = (std::sin(phase) * 0.7f + lp * 1.6f) * std::exp(-t * 18.0f) * minf(t * 1500.0f, 1.0f);
+        }
+    } else if (id == SOUND_STEP) {
+        len = AUDIO_SAMPLE_RATE * 7 / 100;
+        f32 lp = 0.0f, lp2 = 0.0f;
+        for (u32 i = 0; i < len; ++i) {
+            f32 t = (f32)i / sr;
+            lp += (rnd() - lp) * 0.25f;
+            lp2 += (lp - lp2) * 0.25f;
+            out[i] = lp2 * 2.2f * std::exp(-t * 60.0f) * minf(t * 2000.0f, 1.0f);
+        }
+    } else if (id == SOUND_HOP) {
+        len = AUDIO_SAMPLE_RATE * 18 / 100;
+        for (u32 i = 0; i < len; ++i) {
+            f32 t = (f32)i / sr;
+            out[i] = (std::sin(6.2831853f * 1320.0f * t) * 0.25f + std::sin(6.2831853f * 1980.0f * t) * 0.12f) *
+                     std::exp(-t * 20.0f) * minf(t * 800.0f, 1.0f);
+        }
+    }
+    f32 peak = 0.0f;
+    for (u32 i = 0; i < AUDIO_SOUND_FRAMES; ++i) peak = maxf(peak, absf(out[i]));
+    f32 norm = peak > 0.0f ? 0.5f / peak : 0.0f;
+    for (u32 i = 0; i < AUDIO_SOUND_FRAMES; ++i) out[i] *= norm;
+    return len;
+}
+
 bool audio_mixer_init(AudioMixer* m, Arena* arena) {
     memset(m, 0, sizeof(*m));
     m->tuning = audio_default_tuning();
     for (u32 s = 0; s < SOUND_COUNT; ++s) {
         m->sounds[s] = (f32*)arena_try_push(arena, sizeof(f32) * AUDIO_SOUND_FRAMES);
         if (!m->sounds[s]) return false;
-        synth_sound(s, m->sounds[s]);
+        if (s >= SOUND_WIND) {
+            m->lengths[s] = synth_movement(s, m->sounds[s]);
+        } else {
+            synth_sound(s, m->sounds[s]);
+            m->lengths[s] = AUDIO_SOUND_FRAMES;
+        }
     }
     return true;
 }
@@ -104,6 +178,11 @@ static void read_sound(AudioMixer* m, AudioVoiceSlot* v, f32 r0, f32 r1, u32 fra
     f64 phase = v->phase;
     f32 step = frames ? (r1 - r0) / (f32)frames : 0.0f;
     for (u32 i = 0; i < frames; ++i) {
+        if (v->oneshot && (v->finished || phase >= (f64)m->lengths[v->sound])) {
+            v->finished = true;
+            m->mono[i] = 0.0f;
+            continue;
+        }
         u32 i0 = (u32)phase;
         f32 frac = (f32)(phase - (f64)i0);
         u32 i1 = i0 + 1 == AUDIO_SOUND_FRAMES ? 0 : i0 + 1;
@@ -146,7 +225,8 @@ void audio_mixer_render(AudioMixer* m, const AudioScene* scene, f32* out, u32 fr
             v = free_slot;
             memset(v, 0, sizeof(*v));
             v->id = em.id;
-            v->phase = (f64)((em.id * 7919u) % AUDIO_SOUND_FRAMES);  // identical sounds don't phase-lock
+            v->oneshot = em.sound >= SOUND_FIRST_ONESHOT;
+            v->phase = v->oneshot ? 0.0 : (f64)((em.id * 7919u) % AUDIO_SOUND_FRAMES);  // loops: no phase-lock
         }
         if (v->seen) continue;  // duplicate id in one scene
         v->seen = true;
@@ -164,8 +244,11 @@ void audio_mixer_render(AudioMixer* m, const AudioScene* scene, f32* out, u32 fr
         v->rate = r1;
         read_sound(m, v, r0, r1, frames);
         // The first block starts at gain 0; nanohrtf crossfades gain between calls, so it fades in.
-        nh_binauralize_mix(lis, &v->hrtf, {em.pos.x, em.pos.y, em.pos.z}, v->blocks ? gain : 0.0f, m->mono, frames, out);
+        // Loops fade in over their first block; one-shots start at full gain so their attack stays sharp.
+        nh_binauralize_mix(lis, &v->hrtf, {em.pos.x, em.pos.y, em.pos.z}, (v->blocks || v->oneshot) ? gain : 0.0f, m->mono,
+                           frames, out);
         v->last_pos = em.pos;
+        v->last_gain = gain;
         v->blocks += 1;
         active += 1;
     }
@@ -173,7 +256,13 @@ void audio_mixer_render(AudioMixer* m, const AudioScene* scene, f32* out, u32 fr
     for (u32 i = 0; i < RENDER_MAX_EMITTERS; ++i) {
         AudioVoiceSlot* v = &m->slots[i];
         if (v->id == 0 || v->seen) continue;
-        if (v->blocks) {
+        if (v->oneshot && !v->finished) {  // keep playing to the end where it was last heard
+            read_sound(m, v, v->rate, v->rate, frames);
+            nh_binauralize_mix(lis, &v->hrtf, {v->last_pos.x, v->last_pos.y, v->last_pos.z}, v->last_gain, m->mono, frames, out);
+            active += 1;
+            continue;
+        }
+        if (v->blocks && !v->oneshot) {
             read_sound(m, v, v->rate, v->rate, frames);
             nh_binauralize_mix(lis, &v->hrtf, {v->last_pos.x, v->last_pos.y, v->last_pos.z}, 0.0f, m->mono, frames, out);
         }

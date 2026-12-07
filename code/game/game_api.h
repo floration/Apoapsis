@@ -83,8 +83,17 @@ enum SoundId : u32 {
     SOUND_HUM = 0,  // low machine hum (moving platforms)
     SOUND_WHINE,    // bright buzzy tone; pitch changes make Doppler easy to hear
     SOUND_BEACON,   // short beeps twice a second, for judging direction
+    SOUND_WIND,     // filtered noise loop; louder and brighter with speed
+    SOUND_SLIDE,    // scraping noise loop while sliding
+    // One-shots: played once from the start, kept alive to the end even after the emitter is gone.
+    SOUND_JUMP,
+    SOUND_LAND,
+    SOUND_STEP,
+    SOUND_HOP,      // a successful bunny hop
     SOUND_COUNT,
 };
+#define SOUND_FIRST_ONESHOT SOUND_JUMP
+
 
 // A looping 3D sound. The engine renders each one through the owner's nanohrtf HRTF, relative to
 // the camera's full orientation (so "up" follows gravity), and Doppler-shifts it from the

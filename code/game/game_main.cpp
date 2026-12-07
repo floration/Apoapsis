@@ -25,7 +25,7 @@
 #endif
 
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 6u
+#define GAME_STATE_LAYOUT 7u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {
@@ -100,6 +100,17 @@ struct GameState {
     u32 hop_chain;      // consecutive hops without friction
     u32 landed_tick;
     u32 respawns_seen;
+
+    // Movement sounds: one-shots stay in the audio scene briefly (the mixer then plays them to the end).
+    struct PendingSound {
+        u32 id, sound;
+        vec3 pos;
+        f32 gain, pitch, age;
+    } sfx[16];
+    u32 sfx_serial;
+    f32 step_dist;
+    u32 step_count;
+    f32 wind_gain, slide_gain;
 
     // Replays: `rec` always records the current run; `play` is what is being played back.
     Replay rec;
@@ -483,6 +494,85 @@ static void keep_look_direction(GameState* s, quat frame_before) {
     if (absf(local.y) < 0.9999f) s->look_yaw = wrap_angle(std::atan2(-local.x, -local.z));
 }
 
+static void queue_sound(GameState* s, u32 sound, vec3 pos, f32 gain, f32 pitch) {
+    GameState::PendingSound* best = &s->sfx[0];
+    for (u32 i = 0; i < ARRAY_COUNT(s->sfx); ++i)
+        if (s->sfx[i].id == 0 || s->sfx[i].age > best->age) best = &s->sfx[i];
+    best->id = 1000 + (s->sfx_serial++ % 100000);
+    best->sound = sound;
+    best->pos = pos;
+    best->gain = gain;
+    best->pitch = pitch;
+    best->age = 0.0f;
+}
+
+// Jump, landing (louder the harder you hit), footsteps by distance, and a chime on bunny hops.
+static void movement_sound_events(GameState* s, f32 dt, f32 vup_before, bool grounded_before, u32 chain_before) {
+    const PlayerState& p = s->player;
+    if (s->dbg.respawned) return;
+    if (s->dbg.jumped) queue_sound(s, SOUND_JUMP, p.pos, 0.5f, 0.95f + 0.02f * (f32)(p.jumps % 5));
+    if (s->dbg.jumped && s->hop_chain > chain_before && chain_before > 0 && s->last_hop_gain > 0.0f)
+        queue_sound(s, SOUND_HOP, p.pos + p.up * 1.0f, 0.22f, 1.0f + 0.04f * (f32)(s->hop_chain < 10 ? s->hop_chain : 10));
+    if (s->dbg.landed && !grounded_before) {
+        f32 impact = -vup_before;
+        if (impact > 1.5f) {
+            f32 g = clampf(impact / 14.0f, 0.15f, 1.0f);
+            queue_sound(s, SOUND_LAND, p.pos, g, 1.1f - 0.2f * g);
+        }
+        s->step_dist = 0.0f;
+    }
+    f32 speed = length(reject_from(p.vel, p.ground_normal));
+    if ((p.flags & PF_GROUNDED) && !(p.flags & PF_SLIDING) && speed > 1.0f) {
+        s->step_dist += speed * dt;
+        f32 stride = (p.flags & PF_CROUCHED) ? 1.2f : 2.0f;
+        if (s->step_dist >= stride) {
+            s->step_dist -= stride;
+            s->step_count += 1;
+            queue_sound(s, SOUND_STEP, p.pos, 0.3f * minf(speed / 8.0f, 1.2f), (s->step_count & 1) ? 0.92f : 1.06f);
+        }
+    }
+}
+
+// Pending one-shots plus the wind and slide loops, into this frame's audio scene.
+static void add_movement_sounds(GameState* s, const FrameInput* in, RenderFrame* out) {
+    const PlayerState& p = s->player;
+    for (u32 i = 0; i < ARRAY_COUNT(s->sfx); ++i) {
+        GameState::PendingSound* q = &s->sfx[i];
+        if (q->id == 0) continue;
+        q->age += in->frame_dt;
+        if (q->age > 0.08f) {  // long enough for the mixer to pick it up; it then plays to the end
+            q->id = 0;
+            continue;
+        }
+        if (out->emitter_count >= RENDER_MAX_EMITTERS) break;
+        SoundEmitter* e = &out->emitters[out->emitter_count++];
+        e->id = q->id;
+        e->sound = q->sound;
+        e->pos = q->pos;
+        e->vel = V3(0, 0, 0);
+        e->gain = q->gain;
+        e->pitch = q->pitch;
+    }
+    if (s->mode == MODE_NOCLIP) return;
+    f32 speed = length(p.vel);
+    bool air = !(p.flags & PF_GROUNDED);
+    f32 wind_target = clampf((speed - 6.0f) / 24.0f, 0.0f, 1.0f) * 0.7f + (air ? 0.08f : 0.0f);
+    f32 slide_target = (p.flags & PF_SLIDING) ? 0.45f * clampf(speed / 12.0f, 0.3f, 1.3f) : 0.0f;
+    f32 k = 1.0f - std::exp(-in->frame_dt * 8.0f);
+    s->wind_gain += (wind_target - s->wind_gain) * k;
+    s->slide_gain += (slide_target - s->slide_gain) * k;
+    vec3 eye = lerp(s->eye_prev, s->eye, in->alpha);
+    vec3 dir = speed > 0.5f ? p.vel / speed : quat_rotate(p.frame, V3(0, 0, -1));
+    if (s->wind_gain > 0.002f && out->emitter_count < RENDER_MAX_EMITTERS) {
+        SoundEmitter* e = &out->emitters[out->emitter_count++];
+        *e = {50, SOUND_WIND, eye + dir * 3.0f, p.vel, s->wind_gain, 0.8f + minf(speed, 60.0f) / 40.0f};
+    }
+    if (s->slide_gain > 0.002f && out->emitter_count < RENDER_MAX_EMITTERS) {
+        SoundEmitter* e = &out->emitters[out->emitter_count++];
+        *e = {51, SOUND_SLIDE, p.pos, p.vel, s->slide_gain, 0.8f + minf(speed, 30.0f) / 30.0f};
+    }
+}
+
 static void tick(GameMemory* memory, const TickInput* in) {
     GameState* s = get_state(memory);
     f32 dt = in->dt;
@@ -546,6 +636,9 @@ static void tick(GameMemory* memory, const TickInput* in) {
         }
     }
 
+    f32 vup_before = dot(s->player.vel, s->player.up);
+    bool grounded_before = (s->player.flags & PF_GROUNDED) != 0;
+    u32 chain_before = s->hop_chain;
     if (s->mode == MODE_REPLAY) {
         if (!replay_step(&s->play, &s->pb, &s->player, &s->sim, &s->dbg)) {
             finish_playback(s, false);
@@ -586,6 +679,7 @@ static void tick(GameMemory* memory, const TickInput* in) {
         }
     }
     if (s->mode != MODE_NOCLIP) s->eye = player_eye(&s->player);
+    if (s->mode != MODE_NOCLIP) movement_sound_events(s, dt, vup_before, grounded_before, chain_before);
 
     f32 speed = player_tangent_speed(&s->player);
     if (speed > s->max_speed) s->max_speed = speed;
@@ -729,6 +823,7 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
     }
 
     add_test_sounds(s, a, out);
+    add_movement_sounds(s, in, out);
 
     // Debug overlay: contacts and normals of the last tick, ground normal, velocity.
     if (s->overlay) {
