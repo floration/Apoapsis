@@ -68,6 +68,8 @@ enum EntityType : u32 {
     ENT_HAZARD,       // touching it costs a pip and knocks you back
     ENT_LAUNCHPAD,    // launches you along `dir` at `value` m/s
     ENT_HEALTHUP,     // raises max health to 6 and refills it
+    ENT_WALKER,       // enemy: patrols the ground around its home, following gravity (game/enemies.cpp)
+    ENT_FLYER,        // enemy: hovers near its home and chases you when you come close
     ENT_TYPE_COUNT,
 };
 
@@ -77,6 +79,16 @@ struct Entity {
     vec3 dir;    // launch direction / "up" for drawing
     f32 radius;  // trigger radius (added to the capsule radius)
     f32 value;   // launch speed
+    // Enemies (moving entities):
+    vec3 home;   // where it was placed
+    vec3 vel;    // m/s; for walkers the walking direction
+    f32 timer;   // stun time left, or time to the next turn
+    u32 state;   // EnemyState
+};
+
+enum EnemyState : u32 {
+    ENEMY_ACTIVE = 0,
+    ENEMY_STUNNED,  // spun: harmless for a few seconds, and defeated by touching it
 };
 
 #define MAX_ENTITIES 512
@@ -90,6 +102,8 @@ enum GameplayEvent : u32 {
     EV_LAUNCH = 1u << 5,
     EV_HEALTHUP = 1u << 6,
     EV_FELL = 1u << 7,      // fell into the void (costs a pip)
+    EV_STOMP = 1u << 8,     // defeated an enemy (stomp, ground pound, or kicking a stunned one)
+    EV_STUN = 1u << 9,      // stunned an enemy with the spin
 };
 
 struct GameplayState {
@@ -108,7 +122,7 @@ struct GameplayState {
 
 void gameplay_reset(GameplayState* g, const Entity* defs, u32 count, vec3 spawn_pos, f32 spawn_yaw);
 inline const char* entity_type_name(u32 type) {
-    static const char* names[ENT_TYPE_COUNT] = {"shard", "core", "checkpoint", "hazard", "launchpad", "healthup"};
+    static const char* names[ENT_TYPE_COUNT] = {"shard", "core", "checkpoint", "hazard", "launchpad", "healthup", "walker", "flyer"};
     return type < ENT_TYPE_COUNT ? names[type] : "?";
 }
 
@@ -119,6 +133,6 @@ inline u32 entity_type_from_name(const char* name) {  // ENT_TYPE_COUNT if unkno
 }
 
 inline f32 entity_default_radius(u32 type) {
-    const f32 r[ENT_TYPE_COUNT] = {0.6f, 1.0f, 1.2f, 0.8f, 1.5f, 0.7f};
+    const f32 r[ENT_TYPE_COUNT] = {0.6f, 1.0f, 1.2f, 0.8f, 1.5f, 0.7f, 0.6f, 0.5f};
     return type < ENT_TYPE_COUNT ? r[type] : 1.0f;
 }
