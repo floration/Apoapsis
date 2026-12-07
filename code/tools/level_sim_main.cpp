@@ -181,12 +181,27 @@ int main(int argc, char** argv) {
         // (how much of the pad's "up" is added to the aim at the target field's centre) for the
         // flight closest to [seconds] (default 2.2 s: a readable arc, not a cannon shot) that lands in
         // the target field and still lands there at +/-2 m/s.
+        // The target may list several fields ("1,2": a body made of more than one field); the aim
+        // is at their average centre and landing in any of them counts.
         u32 idx = (u32)atoi(argv[3]);
+        u32 targets = 0;
+        vec3 aim = {};
+        u32 aim_n = 0;
+        for (const char* c = argv[4]; *c;) {
+            i32 fi = atoi(c);
+            if (fi >= 0 && fi < 32) {
+                targets |= 1u << fi;
+                aim += grav->fields[fi].center;
+                aim_n += 1;
+            }
+            while (*c && *c != ',') ++c;
+            if (*c == ',') ++c;
+        }
         i32 target = atoi(argv[4]);
         f32 want = argc > 5 ? (f32)atof(argv[5]) : 2.2f;
         const Entity& pad = g_map.entity_defs[idx];
         vec3 up = normalize_or(-gravity_at(pad.pos, &m, grav).g, V3(0, 1, 0));
-        vec3 to = normalize_or(grav->fields[target].center - pad.pos, up);
+        vec3 to = normalize_or(aim * (1.0f / (f32)(aim_n ? aim_n : 1)) - pad.pos, up);
         f32 best_t = 1e9f, best_v = 0, best_lift = 0;
         vec3 best_dir = {};
         for (f32 lift = 0.0f; lift <= 1.61f; lift += 0.1f) {
@@ -197,7 +212,7 @@ int main(int argc, char** argv) {
                 f32 t_mid = 0;
                 for (int k = -1; k <= 1 && good; ++k) {
                     Flight f = fly(pad, dir * (v + 2.0f * k), m, grav, 8.0f);
-                    good = f.landed && f.field == target && f.void_time < 0.5f;
+                    good = f.landed && f.field >= 0 && f.field < 32 && (targets >> f.field & 1u) && f.void_time < 0.5f;
                     if (k == 0) t_mid = f.time;
                 }
                 if (good && absf(t_mid - want) < absf(best_t - want)) best_t = t_mid, best_v = v, best_lift = lift, best_dir = dir;
