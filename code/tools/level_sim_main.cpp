@@ -85,9 +85,19 @@ struct Flight {
 };
 
 // Launches from `pad` with velocity `vel` and runs the sim until standing 0.5 s, a respawn or `seconds`.
-static Flight fly(const Entity& pad, vec3 vel, const MoveTuning& m, const GravityWorld* grav, f32 seconds) {
+static Flight fly(const Entity& pad, vec3 vel, const MoveTuning& m, const GravityWorld* grav, f32 seconds,
+                  bool no_enemies = true) {  // flights check the level, not enemy luck
     static GameplayState play;
-    gameplay_reset(&play, g_map.entity_defs, g_map.entity_count, g_map.spawn_pos, g_map.spawn_yaw);
+    // Without enemies the check is about the level itself (a walker bumping the player is not a
+    // badly placed checkpoint).
+    static Entity defs[MAX_ENTITIES];
+    u32 n = 0;
+    for (u32 e = 0; e < g_map.entity_count && n < MAX_ENTITIES; ++e) {
+        u32 t = g_map.entity_defs[e].type;
+        if (no_enemies && (t == ENT_WALKER || t == ENT_FLYER || t == ENT_BOSS)) continue;
+        defs[n++] = g_map.entity_defs[e];
+    }
+    gameplay_reset(&play, defs, n, g_map.spawn_pos, g_map.spawn_yaw);
     SimWorld world = {&g_world, grav, g_map.spawn_pos, g_map.spawn_yaw, g_map.kin.count ? &g_map.kin : nullptr, &play};
     const f32 dt = 1.0f / m.tick_rate_hz;
     PlayerState s = {};
@@ -278,6 +288,10 @@ int main(int argc, char** argv) {
             }
             if (n < 6) continue;
             vec3 pos = V3(v[0], v[1], v[2]);
+            // Optional "aim x y z" after the targets: where to aim when it is not the field centre
+            // (a ring's tube; its field centre is the empty middle).
+            f32 ax, ay, az;
+            bool has_aim = sscanf(c, " aim %f %f %f", &ax, &ay, &az) == 3;
             i32 pad_idx = -1;
             f32 pd = 1e30f;
             for (u32 e = 0; e < g_map.entity_count; ++e) {
@@ -299,7 +313,7 @@ int main(int argc, char** argv) {
             }
             Tuned t = {};
             if (pad_idx >= 0 && pd < 1.0f && targets)
-                t = tune_pad(g_map.entity_defs[pad_idx], aim * (1.0f / (f32)aim_n), targets, 2.2f, m, grav);
+                t = tune_pad(g_map.entity_defs[pad_idx], has_aim ? V3(ax, ay, az) : aim * (1.0f / (f32)aim_n), targets, 2.2f, m, grav);
             if (t.ok) {
                 fprintf(out, "%s %.0f %.4f %.4f %.4f\n", name, t.speed, t.dir.x, t.dir.y, t.dir.z);
                 printf("autotune %s: speed %.0f lift %.1f flight %.2f s\n", name, t.speed, t.lift, t.time);
@@ -322,7 +336,7 @@ int main(int argc, char** argv) {
         if (cp.type != ENT_CHECKPOINT) continue;
         Entity still = cp;
         still.value = 0;
-        Flight f = fly(still, V3(0, 0, 0), m, grav, 3.0f);
+        Flight f = fly(still, V3(0, 0, 0), m, grav, 3.0f, true);
         bool ok = f.landed && length(f.at - cp.pos) < 2.5f;
         bad += ok ? 0 : 1;
         printf("checkpoint %u at %.1f %.1f %.1f: %s (%.1f m from it)\n", e, cp.pos.x, cp.pos.y, cp.pos.z,

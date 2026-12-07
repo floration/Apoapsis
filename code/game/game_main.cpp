@@ -36,7 +36,7 @@
 #endif
 
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 16u
+#define GAME_STATE_LAYOUT 17u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {

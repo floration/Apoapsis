@@ -439,13 +439,31 @@ static void menu_pause(GameState* s, Ui* u, const UiInput& ui) {
     if (ui_end(u)) close_menu(s);
 }
 
+// A world is the name without its trailing number or "boss" (garden2, gardenboss -> garden). Once a
+// world's first level has been visited (through its hub dome), all of its levels are in the level select.
+static void world_of(const char* level, char* out, u32 cap) {
+    u32 n = (u32)strlen(level);
+    if (n > 4 && strcmp(level + n - 4, "boss") == 0) n -= 4;
+    while (n > 0 && level[n - 1] >= '0' && level[n - 1] <= '9') --n;
+    if (n >= cap) n = cap - 1;
+    memcpy(out, level, n);
+    out[n] = 0;
+}
+
+static bool world_entered(GameState* s, const char* level) {
+    char world[LEVEL_NAME_MAX];
+    world_of(level, world, sizeof(world));
+    const LevelProgress* lp = save_level(&s->slot, world, false);
+    return lp && lp->visited;
+}
+
 static void menu_levels(GameState* s, Ui* u, const UiInput& ui) {
     if (!s->level_count) load_level_list(s);
     i32 hub = hub_index(s);
     u32 list[48], n = 0;
     for (u32 i = 0; i < s->level_count && n < ARRAY_COUNT(list); ++i) {
         const LevelProgress* lp = save_level(&s->slot, s->level_names[i], false);
-        if (i == 0 || (i32)i == hub || (lp && lp->visited)) list[n++] = i;
+        if (i == 0 || (i32)i == hub || (lp && lp->visited) || world_entered(s, s->level_names[i])) list[n++] = i;
     }
     ui_begin(u, g_engine, ui, &s->focus[MENU_LEVELS], "LEVEL SELECT", n + 1, 56);
     for (u32 r = 0; r < n; ++r) {
@@ -467,7 +485,7 @@ static void menu_levels(GameState* s, Ui* u, const UiInput& ui) {
         }
     }
     bool back = ui_button(u, "Back");
-    ui_label(u, "Levels appear here once visited (hub domes open them)");
+    ui_label(u, "A world's levels appear once you enter it through its hub dome");
     if (ui_end(u) || back) s->menu = MENU_PAUSE;
 }
 

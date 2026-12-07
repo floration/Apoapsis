@@ -266,7 +266,7 @@ class Level:
             self.ent(f"{prefix}{i}", "shard", Vector(start).lerp(Vector(end), t))
 
     # --- launch pads -----------------------------------------------------------------------------
-    def pad(self, name, location, normal, targets, speed=30.0):
+    def pad(self, name, location, normal, targets, speed=30.0, aim=None):
         """A launch pad at `location` on a surface with `normal`, meant to land on the body whose
         gravity field centre(s) are `targets` (list of Blender points). Speed and direction come
         from the tuning file (build_level.ps1); until then it launches along the normal."""
@@ -275,7 +275,7 @@ class Level:
         self.orient(e, n)
         bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=1.4, depth=0.3, location=Vector(location) + n * 0.05)
         self.orient(self.finish(bpy.context.object, name + "Disc", self.mat("Pad", (0.30, 0.80, 1.00), 0.2)), n)
-        self.pads.append((name, Vector(location) + n * 0.05, [Vector(t) for t in targets]))
+        self.pads.append((name, Vector(location) + n * 0.05, [Vector(t) for t in targets], aim))
         return e
 
     def pad_on_sphere(self, name, center, radius, toward, targets, lift_deg=20.0):
@@ -289,16 +289,26 @@ class Level:
         os.makedirs(TUNING_DIR, exist_ok=True)
         with open(os.path.join(TUNING_DIR, self.name + ".pads.txt"), "w", encoding="utf-8") as f:
             f.write("# <pad> <pad x y z> <target centre x y z>... in game coordinates (written by apo_level.py)\n")
-            for name, p, targets in self.pads:
+            for name, p, targets, aim in self.pads:
                 vals = list(b2g(p))
                 for t in targets:
                     vals += list(b2g(t))
-                f.write(name + " " + " ".join(f"{v:.3f}" for v in vals) + "\n")
+                line = name + " " + " ".join(f"{v:.3f}" for v in vals)
+                if aim is not None:  # aim point when it is not the field centre (a ring's tube)
+                    line += " aim " + " ".join(f"{v:.3f}" for v in b2g(aim))
+                f.write(line + "\n")
         tuned = os.path.join(TUNING_DIR, self.name + ".tuned.txt")
         applied = 0
         if os.path.exists(tuned):
             for line in open(tuned, encoding="utf-8"):
                 parts = line.split()
+                if len(parts) == 2 and parts[1] == "FAILED" and parts[0].endswith("Home") and parts[0] in bpy.data.objects:
+                    # An optional return pad with no robust launch: leave it out of the level.
+                    bpy.data.objects.remove(bpy.data.objects[parts[0]])
+                    if parts[0] + "Disc" in bpy.data.objects:
+                        bpy.data.objects.remove(bpy.data.objects[parts[0] + "Disc"])
+                    print(f"dropped {parts[0]} (no robust launch)")
+                    continue
                 if len(parts) != 5 or parts[0] not in bpy.data.objects:
                     continue
                 e = bpy.data.objects[parts[0]]

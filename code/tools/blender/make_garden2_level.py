@@ -97,4 +97,8 @@ L.ent("WalkerTrunkUnder", "walker", (-14, 0, -TR - 0.6))
 L.ent("FlyerPod", "flyer", Vector(POD) + Vector((0, 0, 2.0)))  # inside the pod, over the Core
 L.ent("WalkerBranch", "walker", BRANCH + BAXIS * 4 + up_side * (BR + 0.6))
 
+# Speed-challenge goal gate near the Branch's far end, facing along the log.
+goal = L.ent("Goal", "goal", BRANCH + BAXIS * (BL / 2 - 3) + up_side * (BR + 1.6), apo_gold=40.0)
+L.orient(goal, BAXIS)
+
 L.export()

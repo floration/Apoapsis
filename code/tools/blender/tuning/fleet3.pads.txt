@@ -1,0 +1,5 @@
+# <pad> <pad x y z> <target centre x y z>... in game coordinates (written by apo_level.py)
+Pad0to1 0.000 2.050 -4.200 0.000 0.000 -29.000
+Pad1to2 6.097 3.320 -36.267 22.176 0.000 -55.429 aim 9.868 2.524 -52.993
+Pad2to3 15.206 10.787 -57.835 7.861 7.380 -94.759
+Pad3Home 6.061 9.180 -74.709 0.000 0.000 -29.000
