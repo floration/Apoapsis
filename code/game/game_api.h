@@ -10,7 +10,7 @@
 #include "core/core_math.h"
 #include "core/core_types.h"
 
-#define GAME_API_VERSION 12u
+#define GAME_API_VERSION 13u
 
 // ---------------------------------------------------------------------------------------------
 // Input, sampled once per fixed tick.
@@ -135,6 +135,7 @@ struct RenderFrame {
     f32 camera_pitch;         // radians
     f32 look_rad_per_count;   // mouse counts -> radians (0 disables the late latch)
     f32 pitch_limit_rad;
+    f32 look_pitch_sign;      // -1: inverted mouse Y (settings); 0 or 1: normal
     quat camera_rot;          // filled in by the engine
     f32 fov_x_deg;     // horizontal FOV
     f32 near_z;
@@ -151,6 +152,16 @@ struct RenderFrame {
     vec3 listener_vel;
     u32 emitter_count;
     SoundEmitter emitters[RENDER_MAX_EMITTERS];
+
+    // Requests from the game to the engine, applied after the frame (menus and settings).
+    u8 menu_open;           // a menu is up: free the cursor, and a click does not capture the mouse
+    u8 capture_mouse;       // 1: capture the mouse now (a menu closed)
+    u8 quit;                // 1: close the game
+    u8 toggle_fullscreen;   // 1: toggle borderless fullscreen
+    u8 hide_engine_hud;     // 1: hide the engine's debug lines (fps, GPU, tests) next frame
+    i8 set_tearless;        // -1: no change; 0 / 1: present mode
+    u8 pad_[2];
+    f32 set_master_volume;  // < 0: no change
 };
 
 struct FrameInput {
@@ -163,6 +174,14 @@ struct FrameInput {
     u32 reload_count;    // how many times game.dll has been hot reloaded
     u8 paused;
     u8 mouse_captured;
+    // Menus (game/ui.h): the cursor in client pixels, the left button, and the engine settings the
+    // settings menu shows.
+    f32 mouse_x, mouse_y;
+    u8 mouse_down;     // left button held
+    u8 mouse_clicked;  // left button went down since the previous frame
+    u8 tearless;       // present mode: 0 TEARING, 1 TEARLESS
+    u8 fullscreen;
+    f32 master_volume;  // audio.cfg / settings, 0..2
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -197,6 +216,13 @@ struct EngineApi {
     // Last-write time of an asset (same paths as read_asset), 0 if missing. The engine re-bakes
     // assets_src\levels\*.glb in the background when they change, so polling this sees new levels.
     u64 (*asset_time)(const char* path);
+
+    // Menus: a filled rectangle and scaled text in screen pixels (drawn in call order with the text).
+    void (*draw_rect)(f32 x, f32 y, f32 w, f32 h, vec4 color);
+    void (*draw_text_scaled)(f32 x, f32 y, f32 scale, vec4 color, const char* text);
+    // Save data under %LOCALAPPDATA%\Apoapsis\ (plain file names; same rules as write_file/read_file).
+    bool (*write_save)(const char* name, const void* const* parts, const u64* sizes, u32 part_count);
+    u64 (*read_save)(const char* name, void* dst, u64 capacity);
 };
 
 #define MESH_INVALID 0xFFFFFFFFu

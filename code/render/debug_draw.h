@@ -56,6 +56,10 @@ f32 dd_char_width(const DebugDraw* dd);
 f32 dd_line_height(const DebugDraw* dd);
 // Screen-space text with a one-pixel drop shadow. Handles '\n'.
 void dd_text(DebugDraw* dd, f32 x, f32 y, vec4 color, const char* text);
+// The same at scale times the size (titles).
+void dd_text_scaled(DebugDraw* dd, f32 x, f32 y, f32 scale, vec4 color, const char* text);
+// A filled screen-space rectangle (pixels from the top-left), drawn with the text in order.
+void dd_rect(DebugDraw* dd, f32 x, f32 y, f32 w, f32 h, vec4 color);
 
 // Bakes printable ASCII from a monospace font with GDI. Pixels are allocated from `arena`.
 bool font_bake_gdi(Arena* arena, const wchar_t* face, u32 pixel_height, FontAtlas* out);

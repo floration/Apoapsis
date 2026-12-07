@@ -19,6 +19,8 @@
 
 #include "core/core_cfg.h"
 #include "game/game_api.h"
+#include "game/save.h"
+#include "game/ui.h"
 
 #ifndef APO_GIT_HASH
 #define APO_GIT_HASH "unknown"
@@ -28,7 +30,7 @@
 #endif
 
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 11u
+#define GAME_STATE_LAYOUT 12u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {
@@ -66,6 +68,17 @@ enum GameMode : u32 {
     MODE_PLAY = 0,
     MODE_NOCLIP,
     MODE_REPLAY,
+};
+
+enum MenuId : u32 {
+    MENU_NONE = 0,
+    MENU_TITLE,
+    MENU_PAUSE,
+    MENU_SETTINGS,
+    MENU_BINDS,
+    MENU_LEVELS,
+    MENU_ERASE,
+    MENU_ERASE_CONFIRM,
 };
 
 struct GameState {
@@ -134,6 +147,26 @@ struct GameState {
     u64 level_time;        // asset_time of the loaded level, to reload it when it is re-baked
     f32 level_poll;
 
+    // Menus, settings and save slots (game/menus.cpp).
+    u32 menu;               // MenuId; MENU_NONE while playing (the simulation is frozen in a menu)
+    u32 menu_back;          // where the settings menu goes back to
+    i32 focus[8];           // focused row per menu
+    u32 ui_keys;            // UiKey presses gathered by the ticks since the last frame
+    u32 captured_vk;        // a key pressed while waiting for a binding (0 = none yet)
+    i32 binding_action;     // -1: not waiting for a key
+    u32 binding_slot;
+    u32 erase_slot;
+    f32 last_mouse_x, last_mouse_y;
+    Settings settings;
+    bool settings_loaded, settings_dirty;
+    u8 request_capture, request_quit, request_fullscreen;
+    i8 request_tearless;
+    SaveSlot slot;          // the slot being played
+    i32 slot_index;         // -1: none chosen yet
+    SaveSlot slot_info[SAVE_SLOTS];  // what the title screen shows
+    f32 hub_timer;          // after a Core: seconds until the trip back to the hub
+    f32 cfg_body_slew, cfg_bloom;    // movement.cfg / scene.cfg values the comfort settings scale
+
     // Replays: `rec` always records the current run; `play` is what is being played back.
     Replay rec;
     Replay play;
@@ -142,6 +175,11 @@ struct GameState {
     char replay_msg[200];
     u64 replay_msg_tick;
 };
+
+// game/menus.cpp (included further down).
+static void settings_apply(GameState* s);
+static void settings_camera_cfg_changed(GameState* s);
+static void progress_apply(GameState* s);
 
 static const EngineApi* g_engine;
 
@@ -250,6 +288,13 @@ static void init_state(GameState* s) {
     set_fallback_tuning(s);
     s->tick_dt = 0.001f;
     s->map_id = MAP_GARDEN;  // start in World 1; M cycles flat -> planets -> orbit -> garden
+    s->menu = MENU_TITLE;    // the title screen (skipped when the settings say so; see menus.cpp)
+    s->slot_index = -1;
+    s->binding_action = -1;
+    s->request_tearless = -1;
+    settings_default(&s->settings);
+    s->cfg_body_slew = s->move.body_up_slew_rad_per_s;
+    s->cfg_bloom = s->scene.bloom_strength;
 }
 
 // Loads a baked level (.pak from bake.exe) into the map, the collision world and a GPU mesh.
@@ -335,6 +380,7 @@ static void build_world(GameState* s) {
     s->sim.kin = s->map.kin.count ? &s->map.kin : nullptr;
     s->sim.spawn_pos = s->map.spawn_pos;
     s->sim.spawn_yaw = s->map.spawn_yaw;
+    progress_apply(s);  // Cores found on earlier visits, warp gating (menus.cpp)
     LOGI("map %s: %u pieces, %u collision triangles, %u gravity fields%s", current_map_name(s), s->map.count, s->world.count, s->map.has_gravity ? s->map.gravity.count : 0,
          s->world.dropped ? " (SOME DROPPED: raise COLL_MAX_TRIS)" : "");
 }
@@ -390,6 +436,8 @@ static void on_tuning(GameMemory* memory, const char* file, const char* text, u6
             {"exposure", &d->exposure},
         };
         apply_tuning(s, file, text, len, b, ARRAY_COUNT(b));
+        s->cfg_bloom = d->bloom_strength;
+        settings_apply(s);
     } else if (strcmp(file, "camera.cfg") == 0) {
         CameraTuning* c = &s->cam;
         const CfgBinding b[] = {
@@ -407,6 +455,7 @@ static void on_tuning(GameMemory* memory, const char* file, const char* text, u6
         c->fov_deg = clampf(c->fov_deg, 60.0f, 140.0f);
         c->near_z = maxf(c->near_z, 0.001f);
         c->pitch_limit_deg = clampf(c->pitch_limit_deg, 0.0f, 89.9f);
+        settings_camera_cfg_changed(s);  // a hand edit of camera.cfg wins over the saved settings
     } else if (strcmp(file, "movement.cfg") == 0) {
         MoveTuning* m = &s->move;
         const CfgBinding b[] = {
@@ -461,6 +510,8 @@ static void on_tuning(GameMemory* memory, const char* file, const char* text, u6
         m->capsule_height = maxf(m->capsule_height, 2.0f * m->capsule_radius);
         m->collision_skin = clampf(m->collision_skin, 0.0001f, 0.05f);
         m->overbounce = clampf(m->overbounce, 1.0f, 2.0f);
+        s->cfg_body_slew = m->body_up_slew_rad_per_s;
+        settings_apply(s);  // comfort settings scale some movement values
         // A recording is only exact with the tuning it started with.
         if (s->mode == MODE_PLAY) start_recording(s);
     } else if (strcmp(file, "powerups.cfg") == 0) {
@@ -505,7 +556,7 @@ static void update_look(GameState* s, const TickInput* in, f32 dt) {
     if (in->mouse_captured) {
         f32 rad_per_count = deg_to_rad(c.mouse_deg_per_count * c.mouse_sensitivity);
         s->look_yaw -= in->mouse_dx * rad_per_count;
-        s->look_pitch -= in->mouse_dy * rad_per_count;
+        s->look_pitch -= in->mouse_dy * rad_per_count * (s->settings.invert_y ? -1.0f : 1.0f);
     }
     s->pad_yaw_rate = s->pad_pitch_rate = 0.0f;
     if (in->pad.connected) {
@@ -519,31 +570,48 @@ static void update_look(GameState* s, const TickInput* in, f32 dt) {
     s->look_yaw = wrap_angle(s->look_yaw);
 }
 
+// Key bindings (settings menu): mouse buttons only count while the game has the mouse.
+static bool vk_is_mouse(u32 vk) { return vk == 0x01 || vk == 0x02 || vk == 0x04 || vk == 0x05 || vk == 0x06; }
+static bool action_down(const GameState* s, const TickInput* in, u32 a) {
+    for (u32 k = 0; k < 2; ++k) {
+        u32 vk = s->settings.binds[a][k];
+        if (vk && vk < 256 && in->key_down[vk] && (!vk_is_mouse(vk) || in->mouse_captured)) return true;
+    }
+    return false;
+}
+static bool action_pressed(const GameState* s, const TickInput* in, u32 a) {
+    for (u32 k = 0; k < 2; ++k) {
+        u32 vk = s->settings.binds[a][k];
+        if (vk && vk < 256 && in->key_pressed[vk] && (!vk_is_mouse(vk) || in->mouse_captured)) return true;
+    }
+    return false;
+}
+
 static PlayerCmd build_cmd(GameState* s, const TickInput* in) {
     PlayerCmd cmd = {};
     cmd.yaw = s->look_yaw;
     cmd.pitch = s->look_pitch;
     f32 fwd = 0, side = 0;
-    if (in->key_down['W']) fwd += 1;
-    if (in->key_down['S']) fwd -= 1;
-    if (in->key_down['D']) side += 1;
-    if (in->key_down['A']) side -= 1;
+    if (action_down(s, in, ACT_FORWARD)) fwd += 1;
+    if (action_down(s, in, ACT_BACK)) fwd -= 1;
+    if (action_down(s, in, ACT_RIGHT)) side += 1;
+    if (action_down(s, in, ACT_LEFT)) side -= 1;
     if (in->pad.connected) {
         fwd += in->pad.left_stick.y;
         side += in->pad.left_stick.x;
     }
     cmd.move_fwd = clampf(fwd, -1, 1);
     cmd.move_side = clampf(side, -1, 1);
-    if (in->key_down[KEY_SPACE] || (in->pad.buttons & PAD_A)) cmd.buttons |= BTN_JUMP;
-    if (in->key_down[KEY_CONTROL] || in->key_down['C'] || (in->pad.buttons & PAD_B)) cmd.buttons |= BTN_CROUCH;
-    if (in->key_pressed[KEY_SPACE] || (in->pad.pressed & PAD_A)) cmd.pressed |= BTN_JUMP;
+    if (action_down(s, in, ACT_JUMP) || (in->pad.buttons & PAD_A)) cmd.buttons |= BTN_JUMP;
+    if (action_down(s, in, ACT_CROUCH) || (in->pad.buttons & PAD_B)) cmd.buttons |= BTN_CROUCH;
+    if (action_pressed(s, in, ACT_JUMP) || (in->pad.pressed & PAD_A)) cmd.pressed |= BTN_JUMP;
     if (s->move.wheel_jump > 0.5f && in->mouse_wheel != 0.0f && in->mouse_captured) cmd.pressed |= BTN_JUMP;
-    if (in->key_pressed[KEY_CONTROL] || in->key_pressed['C'] || (in->pad.pressed & PAD_B)) cmd.pressed |= BTN_CROUCH;
-    if (in->key_pressed['R'] || (in->pad.pressed & PAD_Y)) cmd.pressed |= BTN_RESPAWN;
-    if (in->key_pressed['E'] || in->key_pressed[0x02] || (in->pad.pressed & PAD_X)) cmd.pressed |= BTN_SPIN;  // E / right mouse
-    if (in->key_pressed['Q'] || (in->pad.pressed & PAD_RIGHT_SHOULDER)) cmd.pressed |= BTN_POUND;
-    // Powerup use: left mouse (while captured), F, or the right trigger.
-    bool fire = (in->mouse_captured && in->key_down[0x01]) || in->key_down['F'] || in->pad.right_trigger > 0.5f;
+    if (action_pressed(s, in, ACT_CROUCH) || (in->pad.pressed & PAD_B)) cmd.pressed |= BTN_CROUCH;
+    if (action_pressed(s, in, ACT_RESPAWN) || (in->pad.pressed & PAD_Y)) cmd.pressed |= BTN_RESPAWN;
+    if (action_pressed(s, in, ACT_SPIN) || (in->pad.pressed & PAD_X)) cmd.pressed |= BTN_SPIN;
+    if (action_pressed(s, in, ACT_POUND) || (in->pad.pressed & PAD_RIGHT_SHOULDER)) cmd.pressed |= BTN_POUND;
+    // Powerup use: its binding (left mouse / F by default) or the right trigger.
+    bool fire = action_down(s, in, ACT_USE) || in->pad.right_trigger > 0.5f;
     if (fire) cmd.buttons |= BTN_FIRE;
     if (fire && !s->fire_held) cmd.pressed |= BTN_FIRE;
     s->fire_held = fire;
@@ -771,6 +839,7 @@ static void add_movement_sounds(GameState* s, const FrameInput* in, RenderFrame*
 }
 
 #include "game/powerups_view.cpp"
+#include "game/menus.cpp"
 
 static void tick(GameMemory* memory, const TickInput* in) {
     GameState* s = get_state(memory);
@@ -781,6 +850,7 @@ static void tick(GameMemory* memory, const TickInput* in) {
         if (s->mode == MODE_PLAY) start_recording(s);  // a recording has one tick length
     }
     s->eye_prev = s->eye;
+    if (menus_tick(s, in)) return;  // a menu is up: it gets the keys, the world stays still
 
     // Game hotkeys.
     if (in->key_pressed[KEY_F4]) s->overlay = !s->overlay;
@@ -887,6 +957,7 @@ static void tick(GameMemory* memory, const TickInput* in) {
     if (s->mode != MODE_NOCLIP) s->eye = player_eye(&s->player);
     if (s->mode != MODE_NOCLIP) movement_sound_events(s, dt, vup_before, grounded_before, chain_before);
     if (s->mode != MODE_NOCLIP) power_sound_events(s);
+    progress_tick(s, dt);  // Cores into the save slot, warps, the trip back to the hub
 
     f32 speed = player_tangent_speed(&s->player);
     if (speed > s->max_speed) s->max_speed = speed;
@@ -1023,6 +1094,7 @@ static void poll_level_reload(GameState* s, f32 frame_dt) {
 
 static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
     GameState* s = get_state(memory);
+    menus_frame_begin(s, in, out);
     poll_level_reload(s, in->frame_dt);
     const EngineApi* e = g_engine;
     f32 a = in->alpha;
@@ -1044,6 +1116,7 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
         out->look_rad_per_count = deg_to_rad(s->cam.mouse_deg_per_count * s->cam.mouse_sensitivity);
     }
     out->pitch_limit_rad = limit;
+    out->look_pitch_sign = s->settings.invert_y ? -1.0f : 1.0f;
     out->camera_rot = out->camera_basis * quat_axis_angle(V3(0, 1, 0), out->camera_yaw) *
                       quat_axis_angle(V3(1, 0, 0), out->camera_pitch);
     out->fov_x_deg = s->cam.fov_deg;
@@ -1114,11 +1187,12 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
                     d->mesh = MESH_SPHERE;
                     vec3 at = en.pos + en.dir * (0.25f * std::sin(t * 1.5f));
                     d->model = mat4_trs(at, quat_identity(), V3(0.55f, 0.55f, 0.55f));
-                    d->color = V4(2.2f, 1.7f, 0.5f, 0);
+                    bool found_before = en.state == CORE_SAVED;  // a ghost: collected on an earlier visit
+                    d->color = found_before ? V4(0.45f, 0.5f, 0.75f, 0) : V4(2.2f, 1.7f, 0.5f, 0);
                     DrawMesh* glow = &out->meshes[out->mesh_count++];
                     glow->mesh = MESH_ATMOSPHERE;
                     glow->model = mat4_trs(at, quat_identity(), V3(1.1f, 1.1f, 1.1f));
-                    glow->color = V4(1.0f, 0.8f, 0.3f, 2.0f);
+                    glow->color = found_before ? V4(0.4f, 0.5f, 0.9f, 0.7f) : V4(1.0f, 0.8f, 0.3f, 2.0f);
                     break;
                 }
                 case ENT_HEALTHUP: {
@@ -1211,14 +1285,14 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
     f32 lh = in->text_line_height;
     f32 cw = lh * 0.55f;
     f32 cx = in->screen_width * 0.5f, cy = in->screen_height * 0.5f;
-    if (in->mouse_captured || s->mode == MODE_REPLAY) e->draw_text(cx - cw * 0.5f, cy - lh * 0.5f, V4(1, 1, 1, 0.85f), "+");
+    if ((in->mouse_captured || s->mode == MODE_REPLAY) && s->settings.crosshair && !s->menu) e->draw_text(cx - cw * 0.5f, cy - lh * 0.5f, V4(1, 1, 1, 0.85f), "+");
     f32 speed = player_tangent_speed(&p);
     char text[1024];
     str_format(text, sizeof(text), "%6.2f m/s", speed);
     vec4 sc_col = speed > s->speed_ref + 0.02f ? V4(0.45f, 1.0f, 0.5f, 1) : speed < s->speed_ref - 0.02f ? V4(1, 0.55f, 0.45f, 1) : V4(1, 1, 1, 1);
     e->draw_text(cx - cw * 5.0f, cy + lh * 3.0f, sc_col, text);
     str_format(text, sizeof(text), "%s  hop %+.2f  chain %u", state_name(&p), s->last_hop_gain, s->hop_chain);
-    e->draw_text(cx - cw * (f32)strlen(text) * 0.5f, cy + lh * 4.2f, V4(0.8f, 0.85f, 0.95f, 0.9f), text);
+    if (s->settings.show_debug) e->draw_text(cx - cw * (f32)strlen(text) * 0.5f, cy + lh * 4.2f, V4(0.8f, 0.85f, 0.95f, 0.9f), text);
     // Gameplay HUD: health pips, shards, cores; and the banner for pickups and hits.
     {
         const GameplayState& g = s->gameplay;
@@ -1253,21 +1327,23 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
                "%s  |  %s  |  %s  |  speed %.2f m/s  max %.2f  vertical %+.2f  |  jumps %u  respawns %u\n"
                "pos %.2f %.2f %.2f  |  %s  |  game.dll load #%u  state %.1f MB  |  tuning %u events, last %s: %s\n"
                "WASD move  Space/wheel jump  Ctrl/C crouch (slide at speed)  E/RMB spin  Q ground pound  LMB/F/RT powerup  R respawn  N noclip  F4 overlay  "
-               "F7 save replay  F9 instant replay  Shift+F9 play saved  M switch map",
+               "F7 save replay  F9 instant replay  Shift+F9 play saved  M switch map  Esc menu",
                current_map_name(s), mode, state_name(&p), speed, s->max_speed, dot(p.vel, p.up), p.jumps, p.respawns, p.pos.x, p.pos.y,
                p.pos.z, rec, s->load_count, (f64)sizeof(GameState) / (1024.0 * 1024.0), s->tuning_events,
                s->last_tuning_file[0] ? s->last_tuning_file : "-", s->last_tuning_status);
-    e->draw_text(x, y, V4(0.85f, 0.9f, 1.0f, 1), text);
+    if (s->settings.show_debug) e->draw_text(x, y, V4(0.85f, 0.9f, 1.0f, 1), text);
     if (s->replay_msg[0] && (s->ticks - s->replay_msg_tick) * s->tick_dt < 8.0f) {
         bool bad = strstr(s->replay_msg, "DIVERGED") || strstr(s->replay_msg, "could not") || strstr(s->replay_msg, "unusable");
         e->draw_text(x, y + lh * 3.2f, bad ? V4(1, 0.4f, 0.35f, 1) : V4(0.45f, 1.0f, 0.5f, 1), s->replay_msg);
     }
 
-    if (!in->mouse_captured && s->mode != MODE_REPLAY) {
+    if (!in->mouse_captured && s->mode != MODE_REPLAY && !s->menu) {
         const char* hint = "Click the window to capture the mouse";
         f32 w = (f32)strlen(hint) * cw;
         e->draw_text((in->screen_width - w) * 0.5f, cy + 40.0f, V4(1, 1, 1, 0.8f), hint);
     }
+    warp_hud(s, in, cx, cw, lh);
+    menus_frame_end(s, in, out);
 }
 
 extern "C" __declspec(dllexport) void game_get_exports(GameExports* out) {

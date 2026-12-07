@@ -38,6 +38,7 @@ void gameplay_step(GameplayState* g, PlayerState* p, const MoveTuning* m, f32 dt
     g->events = 0;
     g->invulnerable = maxf(g->invulnerable - dt, 0.0f);
     g->launch_cooldown = maxf(g->launch_cooldown - dt, 0.0f);
+    g->warp_cooldown = maxf(g->warp_cooldown - dt, 0.0f);
     f32 r = m->capsule_radius;
     for (u32 i = 0; i < MAX_ENTITIES; ++i) {
         if (!g->entities.alive[i]) continue;
@@ -51,7 +52,7 @@ void gameplay_step(GameplayState* g, PlayerState* p, const MoveTuning* m, f32 dt
                 g->events |= EV_SHARD;
                 break;
             case ENT_CORE:
-                g->cores += 1;
+                if (e->state != CORE_SAVED) g->cores += 1;
                 g->entities.remove(g->entities.handle_of(i));
                 g->events |= EV_CORE;
                 break;
@@ -77,6 +78,15 @@ void gameplay_step(GameplayState* g, PlayerState* p, const MoveTuning* m, f32 dt
                     p->ground_body = -1;
                     g->launch_cooldown = 0.5f;
                     g->events |= EV_LAUNCH;
+                }
+                break;
+            case ENT_WARP:
+                if (g->warp_cooldown <= 0.0f) {
+                    u32 need = warp_cores(e->value), level = warp_level(e->value);
+                    g->warp_need = need;
+                    g->warp_to = level == WARP_NO_LEVEL ? -1 : (i32)level;
+                    g->events |= g->cores_saved >= need ? EV_WARP : EV_WARP_LOCKED;
+                    g->warp_cooldown = 1.0f;
                 }
                 break;
             case ENT_POWERUP:

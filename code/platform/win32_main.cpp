@@ -11,6 +11,7 @@
 // in the HUD. `apoapsis.exe --test` runs the same suite without a window and sets the exit code.
 
 #include "platform/win32_include.h"
+#include <shlobj.h>  // SHGetKnownFolderPath (save data)
 
 #include "core/core_cfg.cpp"
 #include "core/core_log.cpp"
@@ -49,6 +50,7 @@ struct EngineTuning {
 };
 static EngineTuning g_engine_tuning = {1000.0f, 50.0f, 0.0f, 100.0f, 0.0f, false};
 static Audio* g_audio;  // null when there is no audio (the mixer thread retries a missing device itself)
+static AudioTuning g_audio_tuning;  // as last applied (audio.cfg, then the settings menu's volume)
 
 static u32 max_ticks_for(const EngineTuning& t) {
     f64 n = (f64)t.max_catchup_ms * 0.001 * (f64)t.tick_hz;
@@ -288,19 +290,21 @@ static void api_log(LogLevel level, const char* message) { log_write(level, "%s"
 
 // Replay files live in <root>\replays\. Names are plain file names from game.dll.
 static wchar_t g_replay_dir[MAX_PATH];
+// Save data and settings live in %LOCALAPPDATA%\Apoapsis\ (handoff "Persistence").
+static wchar_t g_save_dir[MAX_PATH];
 
-static bool replay_path(const char* name, wchar_t* out) {
-    if (!name || !name[0] || strlen(name) > 64) return false;
+static bool file_in(const wchar_t* dir, const char* name, wchar_t* out) {
+    if (!dir[0] || !name || !name[0] || strlen(name) > 64) return false;
     for (const char* c = name; *c; ++c)
         if (*c == '\\' || *c == '/' || *c == ':' || (c[0] == '.' && c[1] == '.')) return false;
-    wsprintfW(out, L"%s\\%S", g_replay_dir, name);
+    wsprintfW(out, L"%s\\%S", dir, name);
     return true;
 }
 
-static bool api_write_file(const char* name, const void* const* parts, const u64* sizes, u32 count) {
+static bool write_parts(const wchar_t* dir, const char* name, const void* const* parts, const u64* sizes, u32 count) {
     wchar_t path[MAX_PATH], tmp[MAX_PATH];
-    if (!replay_path(name, path)) return false;
-    CreateDirectoryW(g_replay_dir, nullptr);
+    if (!file_in(dir, name, path)) return false;
+    CreateDirectoryW(dir, nullptr);
     wsprintfW(tmp, L"%s.tmp", path);
     HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
@@ -420,9 +424,9 @@ static u32 api_create_mesh(const char* key, const f32* vertices, u32 vertex_coun
     return g_renderer ? renderer_create_mesh(g_renderer, key, vertices, vertex_count, indices, index_count) : MESH_INVALID;
 }
 
-static u64 api_read_file(const char* name, void* dst, u64 capacity) {
+static u64 read_whole(const wchar_t* dir, const char* name, void* dst, u64 capacity) {
     wchar_t path[MAX_PATH];
-    if (!replay_path(name, path)) return 0;
+    if (!file_in(dir, name, path)) return 0;
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return 0;
     LARGE_INTEGER size;
@@ -439,6 +443,29 @@ static u64 api_read_file(const char* name, void* dst, u64 capacity) {
     }
     CloseHandle(h);
     return total;
+}
+
+static bool api_write_file(const char* name, const void* const* parts, const u64* sizes, u32 count) {
+    return write_parts(g_replay_dir, name, parts, sizes, count);
+}
+static u64 api_read_file(const char* name, void* dst, u64 capacity) { return read_whole(g_replay_dir, name, dst, capacity); }
+static bool api_write_save(const char* name, const void* const* parts, const u64* sizes, u32 count) {
+    return write_parts(g_save_dir, name, parts, sizes, count);
+}
+static u64 api_read_save(const char* name, void* dst, u64 capacity) { return read_whole(g_save_dir, name, dst, capacity); }
+static void api_draw_rect(f32 x, f32 y, f32 w, f32 h, vec4 c) { dd_rect(&g_dd, x, y, w, h, c); }
+static void api_draw_text_scaled(f32 x, f32 y, f32 s, vec4 c, const char* t) { dd_text_scaled(&g_dd, x, y, s, c, t); }
+
+// %LOCALAPPDATA%\Apoapsis (created on first save).
+static void find_save_dir() {
+    PWSTR base = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base)) && base) {
+        wsprintfW(g_save_dir, L"%s\\Apoapsis", base);
+        LOGI("save data: %ls", g_save_dir);
+    } else {
+        LOGW("save data: %%LOCALAPPDATA%% not found; saving is off");
+    }
+    if (base) CoTaskMemFree(base);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -532,6 +559,8 @@ static void forward_tuning(void* user, const char* file, const char* text, u64 l
         t.doppler_scale = clampf(t.doppler_scale, 0.0f, 10.0f);
         t.rolloff_ref_m = clampf(t.rolloff_ref_m, 0.1f, 100.0f);
         t.max_distance_m = clampf(t.max_distance_m, 1.0f, 10000.0f);
+        if (g_audio_tuning.master_volume > 0.0f || g_audio_tuning.speed_of_sound > 0.0f) t.master_volume = g_audio_tuning.master_volume;  // the settings menu owns the volume once set
+        g_audio_tuning = t;
         audio_set_tuning(g_audio, &t);
         LOGI("tuning audio.cfg: volume %.2f, speed of sound %.0f m/s, doppler x%.2f, rolloff from %.1f m", t.master_volume,
              t.speed_of_sound, t.doppler_scale, t.rolloff_ref_m);
@@ -645,6 +674,29 @@ static void take_foreground(HWND hwnd) {
     if (attached) AttachThreadInput(fg_thread, me, FALSE);
 }
 
+// What the game asked of the engine this frame (menus, settings).
+static bool g_hide_engine_hud, g_ui_was_down;
+static void apply_game_requests(const RenderFrame* f, Win32Window* window) {
+    g_hide_engine_hud = f->hide_engine_hud != 0;
+    if (f->menu_open != (window->menu_open ? 1 : 0)) {
+        window->menu_open = f->menu_open != 0;
+        if (window->menu_open) win32_set_mouse_capture(window, false);
+    }
+    if (f->capture_mouse && !window->menu_open && window->focused) win32_set_mouse_capture(window, true);
+    if (f->toggle_fullscreen) win32_toggle_fullscreen(window);
+    if (f->quit) window->quit_requested = true;
+    if (f->set_tearless >= 0 && (f->set_tearless != 0) != (g_engine_tuning.tearless >= 0.5f)) {
+        g_engine_tuning.tearless = f->set_tearless ? 1.0f : 0.0f;
+        pacer_apply_tuning(g_engine_tuning);
+        LOGI("present: %s (settings)", pacer_mode_name(&g_pacer));
+    }
+    if (f->set_master_volume >= 0.0f && clampf(f->set_master_volume, 0.0f, 2.0f) != g_audio_tuning.master_volume) {
+        if (g_audio_tuning.speed_of_sound <= 0.0f) g_audio_tuning = audio_default_tuning();
+        g_audio_tuning.master_volume = clampf(f->set_master_volume, 0.0f, 2.0f);
+        audio_set_tuning(g_audio, &g_audio_tuning);
+    }
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     QueryPerformanceFrequency(&g_qpc_freq);
     QueryPerformanceCounter(&g_qpc_start);
@@ -729,6 +781,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     engine.read_asset = api_read_asset;
     engine.create_mesh = api_create_mesh;
     engine.asset_time = api_asset_time;
+    engine.draw_rect = api_draw_rect;
+    engine.draw_text_scaled = api_draw_text_scaled;
+    engine.write_save = api_write_save;
+    engine.read_save = api_read_save;
+    find_save_dir();
     wsprintfW(g_autobake.src_dir, L"%s\\assets_src\\levels", paths.root);
     wsprintfW(g_autobake.dst_dir, L"%s\\assets\\levels", paths.root);
     wsprintfW(g_autobake.baker, L"%s\\bake.exe", paths.exe_dir);
@@ -818,6 +875,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
             load_test = !load_test;
             LOGI("load test %s", load_test ? "on (+60 ms per frame)" : "off");
         }
+        bool ui_clicked = input.frame_pressed[VK_LBUTTON] != 0 || (window.menu_open && GetAsyncKeyState(VK_LBUTTON) < 0 && !g_ui_was_down);
+        g_ui_was_down = GetAsyncKeyState(VK_LBUTTON) < 0;
         memset(input.frame_pressed, 0, sizeof(input.frame_pressed));
         if (window.resized) {
             renderer_mark_resized(renderer);
@@ -866,8 +925,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
         // Build and render the frame.
         dd_reset(&g_dd);
         f32 hud_bottom = 0;
-        draw_engine_hud(&hud_bottom, renderer, &clock, ticks, frame_ms, fps, &game, &forward, paused, load_test, now,
-                        &renderer->mem);
+        if (!g_hide_engine_hud)
+            draw_engine_hud(&hud_bottom, renderer, &clock, ticks, frame_ms, fps, &game, &forward, paused, load_test, now,
+                            &renderer->mem);
         memset(render_frame, 0, sizeof(RenderFrame));
         render_frame->camera_rot = quat_identity();
         render_frame->camera_basis = quat_identity();
@@ -884,7 +944,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
             fi.reload_count = game.reload_count;
             fi.paused = paused ? 1 : 0;
             fi.mouse_captured = window.mouse_captured ? 1 : 0;
+            POINT cursor;
+            if (GetCursorPos(&cursor) && ScreenToClient(window.hwnd, &cursor)) {
+                fi.mouse_x = (f32)cursor.x;
+                fi.mouse_y = (f32)cursor.y;
+            }
+            fi.mouse_down = GetAsyncKeyState(VK_LBUTTON) < 0 && window.focused ? 1 : 0;
+            fi.mouse_clicked = ui_clicked && window.focused && !window.mouse_captured ? 1 : 0;
+            fi.tearless = g_engine_tuning.tearless >= 0.5f ? 1 : 0;
+            fi.fullscreen = window.fullscreen ? 1 : 0;
+            fi.master_volume = g_audio_tuning.speed_of_sound > 0.0f ? g_audio_tuning.master_volume : 1.0f;
+            render_frame->set_tearless = -1;
+            render_frame->set_master_volume = -1.0f;
             game.exports.frame(&game_memory, &fi, render_frame);
+            apply_game_requests(render_frame, &window);
         }
         // 2. CPU late latch: read the mouse once more, as late as possible, and aim the camera with
         //    everything that arrived since the latest tick. The counts stay queued for the next
@@ -895,7 +968,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
         f32 yaw = render_frame->camera_yaw, pitch = render_frame->camera_pitch;
         if (render_frame->look_rad_per_count > 0.0f && window.mouse_captured) {
             yaw -= input.mouse_dx * render_frame->look_rad_per_count;
-            pitch = clampf(pitch - input.mouse_dy * render_frame->look_rad_per_count, -render_frame->pitch_limit_rad,
+            pitch = clampf(pitch - input.mouse_dy * render_frame->look_rad_per_count * (render_frame->look_pitch_sign < 0.0f ? -1.0f : 1.0f), -render_frame->pitch_limit_rad,
                            render_frame->pitch_limit_rad);
         }
         if (game.dll)

@@ -138,7 +138,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
             return 0;  // no beep on Alt+key
         case WM_LBUTTONDOWN:
         case WM_LBUTTONUP:
-            if (msg == WM_LBUTTONDOWN && !w->mouse_captured) {
+            if (msg == WM_LBUTTONDOWN && !w->mouse_captured && !w->menu_open) {
                 win32_set_mouse_capture(w, true);
                 return 0;  // the capturing click is not a game click
             }

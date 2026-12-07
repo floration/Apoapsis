@@ -73,6 +73,7 @@ enum EntityType : u32 {
     ENT_FLYER,        // enemy: hovers near its home and chases you when you come close
     ENT_POWERUP,      // equips the powerup in value (PowerKind; Blender: apo_power = "blast" ...)
     ENT_ANCHOR,       // grapple anchor: the Grapple Line snaps to it from radius m off the aim line
+    ENT_WARP,         // hub dome door to another level: value = warp_value(level index, Cores needed)
     ENT_TYPE_COUNT,
 };
 
@@ -107,6 +108,8 @@ enum GameplayEvent : u32 {
     EV_FELL = 1u << 7,      // fell into the void (costs a pip)
     EV_STOMP = 1u << 8,     // defeated an enemy (stomp, ground pound, or kicking a stunned one)
     EV_STUN = 1u << 9,      // stunned an enemy with the spin
+    EV_WARP = 1u << 10,     // stepped into an open warp: the game switches to level warp_to
+    EV_WARP_LOCKED = 1u << 11,  // stepped into a warp that needs more Cores (warp_need)
 };
 
 struct GameplayState {
@@ -121,12 +124,16 @@ struct GameplayState {
     f32 launch_cooldown;
     u32 events;            // GameplayEvent bits raised this tick (for sound, HUD)
     PowerState power;      // equipped powerup, rockets, grapple (game/powerups.cpp)
+    u32 cores_saved;       // Cores in the save slot, for warp gating (set by the game, not by the sim)
+    i32 warp_to;           // level index of the last EV_WARP (-1: the target level does not exist)
+    u32 warp_need;         // Cores the last touched warp needs
+    f32 warp_cooldown;
     Pool<Entity, MAX_ENTITIES> entities;
 };
 
 void gameplay_reset(GameplayState* g, const Entity* defs, u32 count, vec3 spawn_pos, f32 spawn_yaw);
 inline const char* entity_type_name(u32 type) {
-    static const char* names[ENT_TYPE_COUNT] = {"shard", "core", "checkpoint", "hazard", "launchpad", "healthup", "walker", "flyer", "powerup", "anchor"};
+    static const char* names[ENT_TYPE_COUNT] = {"shard", "core", "checkpoint", "hazard", "launchpad", "healthup", "walker", "flyer", "powerup", "anchor", "warp"};
     return type < ENT_TYPE_COUNT ? names[type] : "?";
 }
 
@@ -136,7 +143,18 @@ inline u32 entity_type_from_name(const char* name) {  // ENT_TYPE_COUNT if unkno
     return ENT_TYPE_COUNT;
 }
 
+// Warps keep two small integers in Entity::value (the .pak entity has one number): the target's index
+// in assets/levels/levels.txt (255 = unknown) and the Cores needed to open it.
+inline f32 warp_value(u32 level_index, u32 cores) { return (f32)((cores & 0xFFFFu) * 256u + (level_index & 0xFFu)); }
+inline u32 warp_level(f32 value) { return (u32)value & 0xFFu; }
+inline u32 warp_cores(f32 value) { return (u32)value >> 8; }
+#define WARP_NO_LEVEL 255u
+
+// Core entities already collected in an earlier visit (state = CORE_SAVED) can be collected again
+// but count for nothing; they are drawn as ghosts.
+#define CORE_SAVED 1u
+
 inline f32 entity_default_radius(u32 type) {
-    const f32 r[ENT_TYPE_COUNT] = {0.6f, 1.0f, 1.2f, 0.8f, 1.5f, 0.7f, 0.6f, 0.5f, 0.9f, 2.5f};
+    const f32 r[ENT_TYPE_COUNT] = {0.6f, 1.0f, 1.2f, 0.8f, 1.5f, 0.7f, 0.6f, 0.5f, 0.9f, 2.5f, 2.0f};
     return type < ENT_TYPE_COUNT ? r[type] : 1.0f;
 }
