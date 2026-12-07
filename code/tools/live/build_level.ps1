@@ -14,6 +14,7 @@ param([Parameter(Mandatory = $true)][string]$Name, [switch]$NoTune)
 $root = (Resolve-Path "$PSScriptRoot\..\..\..").Path
 $blender = "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe"
 $gen = Join-Path $root "code\tools\blender\make_$($Name)_level.py"
+if (-not (Test-Path $gen)) { $gen = Join-Path $root "code\tools\blender\make_world_levels.py" }  # Worlds 2-5, finale, bosses
 $glb = Join-Path $root "assets_src\levels\$Name.glb"
 $pak = Join-Path $root "assets\levels\$Name.pak"
 $bake = Join-Path $root "build\release\bake.exe"

@@ -299,6 +299,13 @@ class Level:
         if os.path.exists(tuned):
             for line in open(tuned, encoding="utf-8"):
                 parts = line.split()
+                if len(parts) == 2 and parts[1] == "FAILED" and parts[0].endswith("Home") and parts[0] in bpy.data.objects:
+                    # An optional return pad with no robust launch: leave it out of the level.
+                    bpy.data.objects.remove(bpy.data.objects[parts[0]])
+                    if parts[0] + "Disc" in bpy.data.objects:
+                        bpy.data.objects.remove(bpy.data.objects[parts[0] + "Disc"])
+                    print(f"dropped {parts[0]} (no robust launch)")
+                    continue
                 if len(parts) != 5 or parts[0] not in bpy.data.objects:
                     continue
                 e = bpy.data.objects[parts[0]]
