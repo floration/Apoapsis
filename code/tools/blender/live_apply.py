@@ -21,6 +21,8 @@
 #   {"op": "scale", "name": "Ledge", "factor": 1.5}
 #   {"op": "color", "name": "Ledge", "color": [r, g, b], "checker": 0.5}
 #   {"op": "delete", "name": "Ledge"}
+#   {"op": "entity", "name": "Shard", "kind": "shard|core|checkpoint|hazard|launchpad|healthup", "center": [...],
+#    "dir": [x, y, z] (launch pads: launch direction), "speed": 25 (launch pads), "radius": 1}
 #
 # Safety rules (an edit that breaks one is skipped and reported; the rest still apply):
 #   - nothing is created, moved, scaled or deleted within CLEARANCE m of the player (player.txt,
@@ -336,6 +338,26 @@ def apply(op):
                 bpy.data.objects.remove(o)
                 raise ValueError(f"{e} (planet {name} not added)")
         return f"added {kind} {name}"
+    if kind == "entity":
+        ek = op["kind"]
+        if ek not in ("shard", "core", "checkpoint", "hazard", "launchpad", "healthup"):
+            raise ValueError(f"unknown entity kind {ek}")
+        name = unique_name(op["name"])
+        c = g2b(op["center"])
+        if ek in ("hazard", "launchpad"):
+            check_clear((c - Vector((1.5,) * 3), c + Vector((1.5,) * 3)), name)
+        e = bpy.data.objects.new(name, None)
+        e.location = c
+        e["apo_entity"] = ek
+        if "radius" in op:
+            e["apo_radius"] = float(max(0.2, min(5.0, op["radius"])))
+        if ek == "launchpad":
+            e["apo_speed"] = float(max(8.0, min(45.0, op.get("speed", 25.0))))
+            d = g2b(op.get("dir", [0, 1, 0])).normalized()
+            e.rotation_mode = "QUATERNION"
+            e.rotation_quaternion = Vector((0, 0, 1)).rotation_difference(d)
+        scene.collection.objects.link(e)
+        return f"added {ek} {name}"
     if kind == "gravity":
         name = unique_name(op["name"])
         add_gravity(name, op.get("type", "point"), g2b(op["center"]), op.get("radius", 10.0), op.get("strength", 25.0),
@@ -346,7 +368,8 @@ def apply(op):
     is_gravity = bool(o.get("apo_gravity"))
     before = gravity_reach(o) if is_gravity else aabb(o)
     check = check_gravity if is_gravity else check_clear
-    check(before, o.name)  # never touch what the player is standing on or inside
+    if kind != "color":  # a colour change moves nothing
+        check(before, o.name)  # never touch what the player is standing on or inside
     # A planet's gravity field sits on its centre: moving, scaling or deleting the planet takes
     # the field along.
     companions = [] if is_gravity or kind == "color" else [
