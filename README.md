@@ -63,11 +63,11 @@ Levels are made in Blender and exported as glTF binary (`.glb`) into `assets_src
 frame (read back from the GPU, never the desktop) to `live\shots\` with the player pose in a
 `.txt` beside it, and keeps `live\player.txt` current. The title bar says LIVE EDIT while it runs.
 
-Claude works the other end: `code	ools\live\live_take.ps1` collects each batch of 10 shots
+Claude works the other end: `code\tools\live\live_take.ps1` collects each batch of 10 shots
 (older unread shots are deleted), Claude reviews them, keeps running notes in `live
 otes.md` and
-edits the level with `code	ools\live\live_edit.ps1`, which runs
-`code	oolslender\live_apply.py` in headless Blender. The game re-bakes and reloads the level in
+edits the level with `code\tools\live\live_edit.ps1`, which runs
+`code\toolslender\live_apply.py` in headless Blender. The game re-bakes and reloads the level in
 place within a second. The edit script refuses anything within 4 m of the player or the spawn,
 any gravity change that would act on the player right now, and more than 8 edits at once. Every
 version of the level is kept in `live\history\`; `live_edit.ps1 -Ops undo` steps back one.
