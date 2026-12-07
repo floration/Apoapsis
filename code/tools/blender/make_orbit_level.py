@@ -137,6 +137,9 @@ for i in range(12):  # a ring of shards around Verdant
     ent(f"Shard{i}", "shard", (11 * math.cos(a), 34 + 11 * math.sin(a), -8))
 ent("Checkpoint", "checkpoint", (0, 34, 1.05))
 ent("CoreEmber", "core", (24, 56, 10.5))
+# Speed challenge: a goal gate on Ember's far side (apo_gold = par seconds; the gate faces its local Z).
+goal = ent("Goal", "goal", (24, 56 + 7.5, 4), apo_gold=35.0)
+goal.rotation_euler = (math.radians(-90), 0, 0)
 ent("HealthUp", "healthup", (28.5, 18, -4))
 # Enemies: walkers patrol Verdant (they follow its gravity), a flyer guards Ember's Core.
 ent("Walker1", "walker", (0, 34 - 9.6, -8))

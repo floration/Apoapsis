@@ -7,6 +7,7 @@
 #include "game/entities.cpp"
 #include "game/enemies.cpp"
 #include "game/bosses.cpp"
+#include "game/trials.cpp"
 #include "game/player_move.cpp"
 #include "game/replay.cpp"
 #include "game/test_map.cpp"
@@ -1387,7 +1388,78 @@ static void test_bosses(TestContext* t) {
         TEST_CHECK(t, b->phase == 4 && g.cores_total == 1);
     }
 }
+// Speed challenges: the clock starts on the first move, stops at the goal with the right medal,
+// R restarts the run; the best-times book and ghosts round-trip.
+static void test_trials(TestContext* t) {
+    MoveTuning m = test_tuning();
+    world_floor(&g_tw);
+    static GameplayState g;
+    Entity goal = {};
+    goal.type = ENT_GOAL;
+    goal.pos = V3(20, 1, 0);
+    goal.dir = V3(-1, 0, 0);
+    goal.radius = 2.5f;
+    goal.value = 3.0f;  // gold par
+    gameplay_reset(&g, &goal, 1, V3(0, 0.02f, 0), 0);
+    TEST_CHECK(t, g.trial.has_goal && !g.trial.running && g.trial.gold_s == 3.0f);
+    SimWorld world = {&g_tw, nullptr, V3(0, 0.02f, 0), 0, nullptr, &g};
+    PlayerState s = {};
+    player_spawn(&s, V3(0, 0.02f, 0), YAW_PLUS_X, &m);
+    PlayerCmd idle = cmd_none(YAW_PLUS_X);
+    for (u32 i = 0; i < 500; ++i) sim_step(&s, &idle, &m, &world, TICK, nullptr);
+    TEST_CHECK(t, !g.trial.running && g.trial.ticks == 0);  // standing still: no clock
+    PlayerCmd run = idle;
+    run.move_fwd = 1;
+    u32 started = 0, finished = 0;
+    for (u32 i = 0; i < 6000 && !g.trial.finished; ++i) {
+        sim_step(&s, &run, &m, &world, TICK, nullptr);
+        if (g.trial.events & TRIAL_EV_START) started++;
+        if (g.trial.events & TRIAL_EV_FINISH) finished++;
+    }
+    f32 secs = (f32)g.trial.ticks * TICK;
+    TEST_CHECK(t, started == 1 && finished == 1 && secs > 2.0f && secs < 3.0f);  // ~17 m at up to 8 m/s
+    TEST_CHECK(t, g.trial.medal == trial_medal(secs, 3.0f) && g.trial.medal >= MEDAL_GOLD);
+    TEST_CHECK(t, trial_medal(3.4f, 3.0f) == MEDAL_SILVER && trial_medal(4.4f, 3.0f) == MEDAL_BRONZE &&
+                  trial_medal(5.0f, 3.0f) == MEDAL_NONE && trial_medal(2.5f, 3.0f) == MEDAL_DEV);
+    // R restarts: back at the start, clock reset.
+    PlayerCmd r = idle;
+    r.pressed = BTN_RESPAWN;
+    sim_step(&s, &r, &m, &world, TICK, nullptr);
+    TEST_CHECK(t, !g.trial.finished && !g.trial.running && g.trial.ticks == 0 && length(s.pos - V3(0, 0.02f, 0)) < 0.1f);
+
+    // Book: submit, best only improves, serialise round trip.
+    static TrialBook book, copy;
+    book.count = 0;
+    TEST_CHECK(t, trial_book_submit(&book, "orbit", 25000, TICK, MEDAL_SILVER));
+    TEST_CHECK(t, !trial_book_submit(&book, "orbit", 26000, TICK, MEDAL_BRONZE));
+    TEST_CHECK(t, trial_book_submit(&book, "orbit", 21000, TICK, MEDAL_GOLD));
+    TEST_CHECK(t, trial_book_submit(&book, "garden", 90000, TICK, MEDAL_NONE));
+    static u8 buf[sizeof(TrialBook) + 64];
+    u32 n = trial_book_serialize(&book, buf, sizeof(buf));
+    TEST_CHECK(t, n > 0 && trial_book_deserialize(&copy, buf, n));
+    const TrialRecord* rec = trial_book_find(&copy, "orbit");
+    TEST_CHECK(t, copy.count == 2 && rec && rec->best_ticks == 21000 && rec->medal == MEDAL_GOLD && rec->runs == 3);
+    TEST_CHECK(t, !trial_book_deserialize(&copy, buf, n - 1));
+
+    // Ghost: interpolates its samples and ends at its run time; file round trip.
+    static Ghost gh, gl;
+    memset(&gh.h, 0, sizeof(gh.h));
+    gh.h.magic = GHOST_MAGIC;
+    gh.h.version = GHOST_VERSION;
+    gh.h.every = GHOST_EVERY;
+    gh.h.tick_s = TICK;
+    for (u32 i = 0; i < 100; ++i) gh.samples[gh.h.count++] = {V3((f32)i, 0, 0), V3(0, 1, 0), 1.8f};
+    gh.h.ticks = 99 * GHOST_EVERY;
+    GhostSample at;
+    TEST_CHECK(t, ghost_pose(&gh, 4, &at) && absf(at.pos.x - 0.5f) < 1e-4f);
+    TEST_CHECK(t, !ghost_pose(&gh, gh.h.ticks, &at));
+    static u8 gbuf[sizeof(GhostHeader) + 100 * sizeof(GhostSample)];
+    memcpy(gbuf, &gh.h, sizeof(GhostHeader));
+    memcpy(gbuf + sizeof(GhostHeader), gh.samples, 100 * sizeof(GhostSample));
+    TEST_CHECK(t, ghost_load(&gl, gbuf, sizeof(gbuf)) && gl.h.count == 100 && gl.samples[42].pos.x == 42.0f);
+}
 static const TestCase g_game_tests[] = {
+    {"game.trials", test_trials},
     {"game.bosses", test_bosses},
     {"game.enemies", test_enemies},
     {"move.techniques", test_techniques},

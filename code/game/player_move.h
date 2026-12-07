@@ -129,6 +129,8 @@ void gameplay_step(GameplayState* g, PlayerState* p, const MoveTuning* m, f32 dt
 void enemies_step(GameplayState* g, PlayerState* p, const MoveTuning* m, const SimWorld* world, f32 dt);
 // Bosses: state machines, projectiles, gravity override (game/bosses.cpp).
 void bosses_step(GameplayState* g, PlayerState* p, const MoveTuning* m, const SimWorld* world, f32 dt);
+// Speed challenge: run clock and goal gates (game/trials.cpp).
+void trial_step(GameplayState* g, PlayerState* p, const MoveTuning* m, const PlayerCmd* cmd, f32 dt);
 
 void player_spawn(PlayerState* s, vec3 pos, f32 yaw, const MoveTuning* m);
 // Turns a just-spawned player to stand along the gravity at its position (no-op in the void).
