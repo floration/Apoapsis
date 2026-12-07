@@ -834,6 +834,18 @@ static bool create_descriptors(Renderer* r) {
     return true;
 }
 
+static void create_timestamps(Renderer* r) {
+    if (!r->phys_props.limits.timestampComputeAndGraphics) {
+        LOGW("GPU timestamps not supported; the perf HUD shows no GPU pass times");
+        return;
+    }
+    VkQueryPoolCreateInfo q = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    q.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    q.queryCount = MAX_FRAMES_IN_FLIGHT * 5;
+    if (vkCreateQueryPool(r->device, &q, nullptr, &r->ts_pool) != VK_SUCCESS) r->ts_pool = VK_NULL_HANDLE;
+    r->ts_period_ns = (f64)r->phys_props.limits.timestampPeriod;
+}
+
 static bool create_frames(Renderer* r) {
     for (u32 i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         FrameResources* f = &r->frames[i];
@@ -1078,6 +1090,7 @@ bool renderer_init(Renderer* r, Arena* permanent, HINSTANCE instance, HWND hwnd,
         !create_shadow_map(r))
         return false;
     write_post_descriptors(r);  // the swapchain (and HDR target) may predate the descriptor sets
+    create_timestamps(r);
     if (!build_pipelines(r)) return false;
     read_shader_times(r, r->shader_times);
     return true;
@@ -1115,6 +1128,7 @@ void renderer_shutdown(Renderer* r) {
     if (r->atmo_pipeline) vkDestroyPipeline(r->device, r->atmo_pipeline, nullptr);
     if (r->sampler) vkDestroySampler(r->device, r->sampler, nullptr);
     if (r->shadow_sampler) vkDestroySampler(r->device, r->shadow_sampler, nullptr);
+    if (r->ts_pool) vkDestroyQueryPool(r->device, r->ts_pool, nullptr);
     if (r->shadow_pipeline) vkDestroyPipeline(r->device, r->shadow_pipeline, nullptr);
     if (r->bloom_down_pipeline) vkDestroyPipeline(r->device, r->bloom_down_pipeline, nullptr);
     if (r->bloom_up_pipeline) vkDestroyPipeline(r->device, r->bloom_up_pipeline, nullptr);
@@ -1262,6 +1276,24 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &begin);
     uploader_record(&r->uploader, cmd);
+    // GPU timings: read this slot's previous results (its fence has signalled), then restart.
+    const u32 TS = 5;
+    u32 ts_base = r->frame_slot * TS;
+    if (r->ts_pool) {
+        if (r->ts_written[r->frame_slot]) {
+            u64 ts[TS];
+            if (vkGetQueryPoolResults(r->device, r->ts_pool, ts_base, TS, sizeof(ts), ts, sizeof(u64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                for (u32 k = 0; k < 4; ++k) {
+                    u64 a = k == 3 ? ts[0] : ts[k], b = k == 3 ? ts[4] : ts[k + 1];
+                    f64 ms = b > a ? (f64)(b - a) * r->ts_period_ns * 1e-6 : 0.0;
+                    r->gpu_ms[k] += (ms - r->gpu_ms[k]) * 0.05;
+                }
+            }
+        }
+        vkCmdResetQueryPool(cmd, r->ts_pool, ts_base, TS);
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_NONE, r->ts_pool, ts_base + 0);
+        r->ts_written[r->frame_slot] = true;
+    }
 
     // Per-frame data into host-visible buffers this frame slot owns.
     f32 aspect = (f32)r->extent.width / (f32)r->extent.height;
@@ -1318,6 +1350,7 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     }
+    if (r->ts_pool) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, r->ts_pool, ts_base + 1);
     VkImage swap_image = r->images[image_index];
     bool msaa = r->samples != VK_SAMPLE_COUNT_1_BIT;
     image_barrier(cmd, r->hdr.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
@@ -1402,6 +1435,7 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
     }
 
     vkCmdEndRendering(cmd);
+    if (r->ts_pool) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, r->ts_pool, ts_base + 2);
 
     // Post: bloom chain (threshold + downsample, then tent upsample back up), then the tonemapped
     // composite into the swapchain, with the HUD text on top.
@@ -1464,6 +1498,7 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
         }
     }
 
+    if (r->ts_pool) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, r->ts_pool, ts_base + 3);
     image_barrier(cmd, swap_image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
@@ -1502,6 +1537,7 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
         }
         vkCmdEndRendering(cmd);
     }
+    if (r->ts_pool) vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, r->ts_pool, ts_base + 4);
     if (capture_begin(r)) {
         // Live-edit screenshot: copy the finished swapchain image (tonemapped, with the HUD) to
         // the host buffer, then hand the image to present as usual.

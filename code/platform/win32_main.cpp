@@ -598,6 +598,12 @@ static void draw_engine_hud(f32* y_out, const Renderer* r, const FixedClock* clo
         dd_text(&g_dd, x, y, red, line);
     }
     y += lh;
+    if (r->ts_pool) {
+        str_format(line, sizeof(line), "GPU %.2f ms  (shadow %.2f  scene %.2f  post %.2f)  |  budget 6.94 ms for 144 fps", r->gpu_ms[3], r->gpu_ms[0],
+                   r->gpu_ms[1], r->gpu_ms[2]);
+        dd_text(&g_dd, x, y, r->gpu_ms[3] > 6.94 ? yellow : grey, line);
+        y += lh;
+    }
     if (r->validation) {
         str_format(line, sizeof(line), "Vulkan validation: %ld errors, %ld warnings", r->validation_errors,
                    r->validation_warnings);
@@ -952,6 +958,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
             char audio_line[160];
             audio_status(g_audio, audio_line, sizeof(audio_line));
             LOGI("%s", audio_line);
+            if (renderer->ts_pool)
+                LOGI("gpu: %.3f ms (shadow %.3f, scene %.3f, post %.3f)", renderer->gpu_ms[3], renderer->gpu_ms[0], renderer->gpu_ms[1],
+                     renderer->gpu_ms[2]);
             perf_reset(&perf, now, clock.dropped_ticks);
             g_pacer.max_read_to_submit = g_pacer.max_submit_to_done = 0.0;
         }
