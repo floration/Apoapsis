@@ -2,11 +2,11 @@
 # and the safety rules) to assets_src\levels\<Level>.glb in headless Blender. The running game
 # re-bakes and reloads the level by itself.
 #
-#   powershell -File code\tools\live\live_edit.ps1 -Ops live\ops.json [-Level orbit]
+#   powershell -File code\tools\live\live_edit.ps1 -Ops live\ops.json [-Level garden]
 #   powershell -File code\tools\live\live_edit.ps1 -Ops describe     (writes live\level_objects.txt)
 #   powershell -File code\tools\live\live_edit.ps1 -Ops undo         (restores the previous version)
 
-param([Parameter(Mandatory = $true)][string]$Ops, [string]$Level = "orbit")
+param([Parameter(Mandatory = $true)][string]$Ops, [string]$Level = "garden")
 
 $root = (Resolve-Path "$PSScriptRoot\..\..\..").Path
 $blender = "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe"

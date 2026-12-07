@@ -61,7 +61,7 @@ static int live_format_pose(char* out, int cap, const LivePose& p) {
     SYSTEMTIME st;
     GetLocalTime(&st);
     return snprintf(out, (size_t)cap,
-                    "level orbit\npos %.2f %.2f %.2f\nup %.3f %.3f %.3f\nlook %.3f %.3f %.3f\nvel %.2f %.2f %.2f\n"
+                    "pos %.2f %.2f %.2f\nup %.3f %.3f %.3f\nlook %.3f %.3f %.3f\nvel %.2f %.2f %.2f\n"
                     "fps %.0f\ntime %04d-%02d-%02d %02d:%02d:%02d.%03d\n",
                     p.pos.x, p.pos.y, p.pos.z, p.up.x, p.up.y, p.up.z, p.look.x, p.look.y, p.look.z, p.vel.x, p.vel.y,
                     p.vel.z, p.fps, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);

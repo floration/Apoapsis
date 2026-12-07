@@ -33,6 +33,7 @@ enum MapId : u32 {
     MAP_FLAT = 0,     // M1: flat ground, one uniform gravity
     MAP_PLANETS,      // M2: planetoids with gravity fields
     MAP_ORBIT,        // M4: the Blender level assets/levels/orbit.pak
+    MAP_GARDEN,       // World 1: the Blender level assets/levels/garden.pak
     MAP_COUNT,
 };
 

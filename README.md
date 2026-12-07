@@ -54,9 +54,11 @@ The frame loop follows the ideas in the owner's Quark latency report: the CPU wa
 Levels are made in Blender and exported as glTF binary (`.glb`) into `assets_src/levels/`. `build.bat` builds `bake.exe` and bakes every `.glb` into `assets/levels/*.pak`; while the game runs it also re-bakes a changed `.glb` in the background and reloads the level in place, so you can export from Blender and see the result straight away.
 
 - Meshes are level geometry and collision (custom property `apo_collide = 0` makes one visual only). The material's Base Color is its colour; material property `apo_checker` sets the checker strength.
-- Empties with custom properties are gameplay data: `apo_spawn = 1` (player start, facing the empty's -Y); `apo_gravity` = `point` / `inverted` / `planar` / `line` / `ring` / `box` / `directional` with `apo_radius`, `apo_strength`, `apo_priority`, `apo_blend`, `apo_length` (the empty's scale is the half size of planar, directional and box fields).
+- Empties with custom properties are gameplay data: `apo_spawn = 1` (player start, facing the empty's +Y); `apo_gravity` = `point` / `inverted` / `planar` / `line` / `ring` / `box` / `directional` with `apo_radius`, `apo_strength`, `apo_priority`, `apo_blend`, `apo_length` (the empty's scale is the half size of planar, directional and box fields).
 - A cube with `apo_motion = "slide"` (`apo_axis`, `apo_amplitude`, `apo_period`) or `"spin"` (`apo_axis`, `apo_rate`) is a moving platform.
 - `code/tools/blender/make_orbit_level.py` builds the test level "orbit" and shows all of the above: `blender -b --factory-startup --python code/tools/blender/make_orbit_level.py -- assets_src/levels/orbit.glb`
+- `code/tools/blender/make_garden_level.py` builds World 1's first level, "Garden" (`garden.glb`), which the game starts in. M cycles flat -> planetoids -> orbit -> garden.
+
 ## Live level editing (play_live.bat)
 
 `play_live.bat` starts the game with `--live`: once a second it saves a screenshot of the game's own
