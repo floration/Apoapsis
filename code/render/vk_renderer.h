@@ -31,6 +31,8 @@ struct MeshGpu {
     u32 index_count;
     VkIndexType index_type;  // 0 (VK_INDEX_TYPE_UINT16) for the built-in meshes
     char key[48];            // dynamic meshes: the name given to create_mesh
+    vec3 bound_center;       // local bounding sphere, for frustum culling
+    f32 bound_radius;
 };
 
 struct Renderer {
@@ -99,6 +101,9 @@ struct Renderer {
     f64 ts_period_ns;
     bool ts_written[MAX_FRAMES_IN_FLIGHT];
     f64 gpu_ms[4];  // shadow, scene, post, total (smoothed)
+    // Quality settings (tuning/graphics.cfg) and culling stats.
+    bool shadows_off, bloom_off;
+    u32 drawn_last, culled_last;
     VkSampler shadow_sampler;
     wchar_t shader_dir[MAX_PATH];
     u64 shader_times[SHADER_COUNT];
@@ -131,6 +136,8 @@ void renderer_shutdown(Renderer* r);
 bool renderer_upload_font(Renderer* r, const FontAtlas* font);
 void renderer_set_frames_in_flight(Renderer* r, u32 count);
 void renderer_mark_resized(Renderer* r);
+// MSAA sample count (1, 2, 4; clamped to what the GPU supports). Rebuilds pipelines and targets.
+void renderer_set_msaa(Renderer* r, u32 samples);
 u32 renderer_create_mesh(Renderer* r, const char* key, const f32* vertices, u32 vertex_count, const u32* indices,
                          u32 index_count);
 // Recompiled SPIR-V on disk is picked up here (pipelines rebuilt; old ones kept on failure).
