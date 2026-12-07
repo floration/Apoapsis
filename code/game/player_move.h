@@ -40,12 +40,20 @@ struct MoveTuning {
     f32 snap_full_speed;     // ground snap reaches its full distance up to this speed...
     f32 snap_zero_speed;     // ...and none from this speed on, so you launch off crests
     f32 void_time_s;         // seconds outside every gravity field before respawning
+    // Techniques (M5).
+    f32 spin_duration, spin_cooldown, spin_boost;        // spin: one upward boost per airtime
+    f32 pound_hang, pound_speed, pound_bounce;           // ground pound: hang, slam speed, bounce (x jump)
+    f32 wallrun_time, wallrun_min_speed, wallrun_gravity; // wall-run: max seconds, min speed, gravity scale
+    f32 wall_jump_out, wall_jump_up;                      // wall-jump: off the wall, up
+    f32 mantle_reach;                                     // mantle: ledge up to this far above the head
 };
 
 enum PlayerButton : u32 {
     BTN_JUMP = 1u << 0,
     BTN_CROUCH = 1u << 1,
     BTN_RESPAWN = 1u << 2,  // only meaningful in `pressed`
+    BTN_SPIN = 1u << 3,
+    BTN_POUND = 1u << 4,
 };
 
 // One tick of player intent. This is what replays record (24 bytes per tick).
@@ -62,6 +70,9 @@ enum PlayerFlag : u32 {
     PF_CROUCHED = 1u << 1,
     PF_SLIDING = 1u << 2,
     PF_JUMPED = 1u << 3,  // left the ground by jumping (no coyote jump until landing again)
+    PF_WALLRUN = 1u << 4,
+    PF_POUND = 1u << 5,     // ground pound in progress
+    PF_SPIN_USED = 1u << 6, // the spin's upward boost was used this airtime
 };
 
 // Every field is 4 bytes, so the struct has no padding and can be compared with memcmp.
@@ -79,6 +90,12 @@ struct PlayerState {
     f32 air_time;        // seconds since last grounded
     f32 void_time;       // seconds outside every gravity field
     i32 ground_body;     // kinematic body we stand on, -1 for static ground or none (velocity is relative to it)
+    vec3 wall_normal;    // last wall touched in the air
+    f32 wall_age;        // seconds since that touch
+    f32 wallrun_used;    // seconds of wall-run used this airtime
+    f32 spin_time;       // > 0 while spinning
+    f32 spin_cooldown;
+    f32 pound_time;      // seconds into the current ground pound
     u32 flags;
     u32 jumps;
     u32 ticks;
@@ -93,6 +110,7 @@ struct PlayerDebug {
     vec3 contact_normal[PLAYER_DEBUG_CONTACTS];
     u32 candidates;
     bool stepped, snapped, landed, jumped, depenetrated, respawned;
+    bool spun, pound_landed, wall_jumped, mantled;
     f32 land_speed;  // tangential speed on the landing tick
 };
 
