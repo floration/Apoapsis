@@ -1,0 +1,27 @@
+# Build output
+/build/
+/dist/
+/assets/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.dll
+*.spv
+*.rdc
+
+# Runtime output
+/logs/
+*.log
+
+# Editor and tool clutter
+.vs/
+.vscode/
+*.user
+*.suo
+*.blend1
+*.blend2
+Thumbs.db
+desktop.ini
