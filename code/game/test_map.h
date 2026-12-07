@@ -35,6 +35,7 @@ enum MapId : u32 {
     MAP_PLANETS,      // M2: planetoids with gravity fields
     MAP_ORBIT,        // M4: the Blender level assets/levels/orbit.pak
     MAP_GARDEN,       // World 1: the Blender level assets/levels/garden.pak
+    MAP_BOSSES,       // boss test arenas: assets/levels/bosses.pak (keys 1-6 warp to each)
     MAP_COUNT,
 };
 

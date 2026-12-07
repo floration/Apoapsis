@@ -13,6 +13,7 @@
 
 #include "core/core_types.h"
 #include "core/level_list.h"
+#include "game/trials.h"
 
 struct BlobHeader {
     u32 magic, version, size, checksum;
@@ -180,6 +181,8 @@ struct SaveSlot {
     char level[LEVEL_NAME_MAX];  // where you were (resume there)
     u32 level_count;
     LevelProgress levels[SAVE_MAX_LEVELS];
+    u32 trials_size;   // speed-challenge best times: trial_book_serialize output (game/trials.h)
+    u8 trials[sizeof(TrialBook) + 64];
 };
 
 inline u32 popcount32(u32 v) {

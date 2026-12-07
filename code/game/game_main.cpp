@@ -9,6 +9,8 @@
 #include "game/entities.cpp"
 #include "game/enemies.cpp"
 #include "game/powerups.cpp"
+#include "game/bosses.cpp"
+#include "game/trials.cpp"
 #include "game/player_move.cpp"
 #include "game/replay.cpp"
 #include "game/test_map.cpp"
@@ -116,6 +118,16 @@ struct GameState {
     u32 hop_chain;      // consecutive hops without friction
     u32 landed_tick;
     u32 respawns_seen;
+
+    // Speed challenges: best times, the best run's ghost, and the run being recorded.
+    TrialBook trial_book;
+    u32 trial_book_loaded;
+    char level_name[32];
+    u32 ghost_valid;
+    Ghost ghost_best;
+    Ghost ghost_rec;
+    char trial_msg[96];
+    f32 trial_msg_time;
 
     // Movement sounds: one-shots stay in the audio scene briefly (the mixer then plays them to the end).
     struct PendingSound {
@@ -350,8 +362,99 @@ static void load_level_list(GameState* s) {
 }
 
 // Maps that come from Blender (baked .pak files); null for the built-in test maps.
+// --- speed challenges: best times file, ghosts ---------------------------------------------------
+
+static const char* level_short_name(GameState* s) {
+    if (s->map_id == MAP_GARDEN && s->level_count) return s->level_names[s->level_index];
+    switch (s->map_id) {
+        case MAP_FLAT: return "flat";
+        case MAP_PLANETS: return "planets";
+        case MAP_ORBIT: return "orbit";
+        case MAP_GARDEN: return "garden";
+        case MAP_BOSSES: return "bosses";
+    }
+    return "level";
+}
+
+// Best times live in the save slot (menus.cpp): slot_write serializes the book into it.
+static void slot_write(GameState* s);
+static void trials_save_book(GameState* s) { slot_write(s); }
+
+// Called after each map build: the best-times file (once) and this level's ghost.
+static void trials_level_loaded(GameState* s) {
+    str_format(s->level_name, sizeof(s->level_name), "%s", level_short_name(s));
+    u64 cap = 0;
+    u8* buf = scratch_area(g_memory, &cap);
+    // The best-times book comes from the save slot (start_slot in menus.cpp).
+
+    s->ghost_valid = 0;
+    s->ghost_rec.h.count = 0;
+    if (!s->gameplay.trial.has_goal) return;
+    char name[64];
+    str_format(name, sizeof(name), "ghost_%s.ghost", s->level_name);
+    u64 n = g_engine->read_file ? g_engine->read_file(name, buf, cap) : 0;
+    if (n && ghost_load(&s->ghost_best, buf, n) && strcmp(s->ghost_best.h.level, s->level_name) == 0) {
+        s->ghost_valid = 1;
+        LOGI("ghost for %s: %.3f s%s", s->level_name, s->ghost_best.h.ticks * s->ghost_best.h.tick_s,
+             strcmp(s->ghost_best.h.build, build_tag()) == 0 ? "" : " (from another build: positions only)");
+    }
+}
+
+// Per tick (after the sim): record the run's samples, and handle a finish.
+static void trials_after_tick(GameState* s, f32 dt) {
+    const TrialState* t = &s->gameplay.trial;
+    Ghost* rec = &s->ghost_rec;
+    if (t->events & TRIAL_EV_START) {
+        memset(&rec->h, 0, sizeof(rec->h));
+        rec->h.magic = GHOST_MAGIC;
+        rec->h.version = GHOST_VERSION;
+        rec->h.every = GHOST_EVERY;
+        rec->h.tick_s = dt;
+    }
+    if (t->running && (t->ticks - 1) % GHOST_EVERY == 0 && rec->h.count < GHOST_MAX_SAMPLES) {
+        GhostSample* g = &rec->samples[rec->h.count++];
+        g->pos = s->player.pos;
+        g->up = s->player.body_up;
+        g->height = s->player.height;
+    }
+    if (!(t->events & TRIAL_EV_FINISH)) return;
+    f32 secs = (f32)t->ticks * dt;
+    const TrialRecord* before = trial_book_find(&s->trial_book, s->level_name);
+    f32 old_best = before && before->best_ticks ? (f32)before->best_ticks * before->tick_s : 0.0f;
+    bool best = trial_book_submit(&s->trial_book, s->level_name, t->ticks, dt, t->medal);
+    trials_save_book(s);
+    if (best) {
+        rec->h.ticks = t->ticks;
+        str_format(rec->h.build, sizeof(rec->h.build), "%s", build_tag());
+        str_format(rec->h.level, sizeof(rec->h.level), "%s", s->level_name);
+        memcpy(&s->ghost_best.h, &rec->h, sizeof(GhostHeader));
+        memcpy(s->ghost_best.samples, rec->samples, (u64)rec->h.count * sizeof(GhostSample));
+        s->ghost_valid = 1;
+        char name[64];
+        str_format(name, sizeof(name), "ghost_%s.ghost", s->level_name);
+        const void* parts[2] = {&rec->h, rec->samples};
+        u64 sizes[2] = {sizeof(GhostHeader), (u64)rec->h.count * sizeof(GhostSample)};
+        if (g_engine->write_file) g_engine->write_file(name, parts, sizes, 2);
+        // The exact replay of the run (inputs since the start), trusted by this build only.
+        replay_set_end(&s->rec, &s->player);
+        str_format(name, sizeof(name), "ghost_%s.rep", s->level_name);
+        const void* rparts[3] = {&s->rec.h, s->rec.cmds, s->rec.checks};
+        u64 rsizes[3] = {sizeof(ReplayHeader), (u64)s->rec.h.tick_count * sizeof(PlayerCmd), (u64)s->rec.h.check_count * sizeof(vec3)};
+        if (s->rec_on && g_engine->write_file) g_engine->write_file(name, rparts, rsizes, 3);
+    }
+    if (best && old_best > 0.0f)
+        str_format(s->trial_msg, sizeof(s->trial_msg), "%s  %.3f s  NEW BEST (was %.3f)", medal_name(t->medal), secs, old_best);
+    else if (best)
+        str_format(s->trial_msg, sizeof(s->trial_msg), "%s  %.3f s  FIRST CLEAR", medal_name(t->medal), secs);
+    else
+        str_format(s->trial_msg, sizeof(s->trial_msg), "%s  %.3f s  (best %.3f)", medal_name(t->medal), secs, old_best);
+    s->trial_msg_time = 6.0f;
+    LOGI("speed challenge %s: %.3f s, %s%s", s->level_name, secs, medal_name(t->medal), best ? ", new best" : "");
+}
+
 static const char* level_path(GameState* s) {
     if (s->map_id == MAP_ORBIT) return "levels/orbit.pak";
+    if (s->map_id == MAP_BOSSES) return "levels/bosses.pak";
     if (s->map_id != MAP_GARDEN) return nullptr;
     str_format(s->level_file, sizeof(s->level_file), "levels/%s.pak", s->level_names[s->level_index]);
     return s->level_file;
@@ -363,6 +466,10 @@ static const char* current_map_name(GameState* s) {
 
 static void build_world(GameState* s) {
     if (!s->level_count) load_level_list(s);
+    if (s->map_id == MAP_BOSSES && !load_level(s, level_path(s))) {
+        LOGW("falling back to the orbit level");
+        s->map_id = MAP_ORBIT;
+    }
     if (s->map_id == MAP_GARDEN && !load_level(s, level_path(s))) {
         LOGW("falling back to the orbit level");
         s->map_id = MAP_ORBIT;
@@ -381,6 +488,7 @@ static void build_world(GameState* s) {
     s->sim.spawn_pos = s->map.spawn_pos;
     s->sim.spawn_yaw = s->map.spawn_yaw;
     progress_apply(s);  // Cores found on earlier visits, warp gating (menus.cpp)
+    trials_level_loaded(s);
     LOGI("map %s: %u pieces, %u collision triangles, %u gravity fields%s", current_map_name(s), s->map.count, s->world.count, s->map.has_gravity ? s->map.gravity.count : 0,
          s->world.dropped ? " (SOME DROPPED: raise COLL_MAX_TRIS)" : "");
 }
@@ -758,6 +866,33 @@ static void movement_sound_events(GameState* s, f32 dt, f32 vup_before, bool gro
         queue_sound(s, SOUND_PICKUP, head, 0.3f, 0.7f);
     }
     if (ev & EV_STUN) queue_sound(s, SOUND_HURT, head, 0.35f, 1.9f);
+    if (s->gameplay.trial.events & TRIAL_EV_START) queue_sound(s, SOUND_CHECKPOINT, head, 0.4f, 1.6f);
+    if (s->gameplay.trial.events & TRIAL_EV_FINISH) queue_sound(s, SOUND_CORE, head, 0.8f, 1.1f);
+    for (u32 i = 0; i < s->gameplay.bosses.count; ++i) {
+        const BossState* b = &s->gameplay.bosses.bosses[i];
+        u32 be = b->events;
+        if (!be) continue;
+        if (be & BEV_TELL) queue_sound(s, SOUND_CHECKPOINT, b->pos, 0.8f, 0.5f);
+        if (be & BEV_ATTACK) queue_sound(s, SOUND_LAUNCH, b->pos, 0.7f, 0.6f);
+        if (be & BEV_FLIP) {
+            queue_sound(s, SOUND_LAUNCH, head, 0.7f, 0.4f);
+            banner("GRAVITY FLIP!");
+        }
+        if (be & BEV_DEFLECT) queue_sound(s, SOUND_PICKUP, head, 0.5f, 0.6f);
+        if (be & BEV_HIT) queue_sound(s, SOUND_LAND, b->pos, 1.0f, 0.5f);
+        if (be & BEV_PHASE) {
+            char text[64];
+            str_format(text, sizeof(text), "%s: PHASE %u", boss_display_name(b->kind), b->phase);
+            banner(text);
+        }
+        if (be & BEV_DEFEATED) {
+            queue_sound(s, SOUND_CORE, head, 0.8f, 0.8f);
+            char text[64];
+            str_format(text, sizeof(text), "%s DEFEATED", boss_display_name(b->kind));
+            banner(text);
+            LOGI("boss defeated: %s", boss_display_name(b->kind));
+        }
+    }
     if (ev & EV_HURT) {
         queue_sound(s, SOUND_HURT, head, 0.6f, 1.0f);
         banner("OUCH");
@@ -854,6 +989,32 @@ static void tick(GameMemory* memory, const TickInput* in) {
 
     // Game hotkeys.
     if (in->key_pressed[KEY_F4]) s->overlay = !s->overlay;
+    // Boss arenas: keys 1-6 warp to the checkpoint nearest each boss (restarts the recording).
+    if (s->map_id == MAP_BOSSES && s->mode == MODE_PLAY) {
+        for (u32 k = 0; k < 6 && k < s->gameplay.bosses.count; ++k) {
+            if (!in->key_pressed['1' + k]) continue;
+            const BossState* b = &s->gameplay.bosses.bosses[k];
+            i32 best = -1;
+            f32 best_d = 1e30f;
+            for (u32 i = 0; i < MAX_ENTITIES; ++i) {
+                if (!s->gameplay.entities.alive[i] || s->gameplay.entities.items[i].type != ENT_CHECKPOINT) continue;
+                f32 d = length(s->gameplay.entities.items[i].pos - b->home);
+                if (d < best_d) {
+                    best_d = d;
+                    best = (i32)i;
+                }
+            }
+            if (best < 0) break;
+            const Entity* cp = &s->gameplay.entities.items[best];
+            s->gameplay.checkpoint_index = best;
+            s->gameplay.checkpoint_pos = cp->pos + cp->dir * 0.05f;
+            player_spawn(&s->player, s->gameplay.checkpoint_pos, s->player.yaw, &s->move);
+            s->look_pitch = 0;
+            s->eye = s->eye_prev = player_eye(&s->player);
+            start_recording(s);
+            LOGI("warped to the %s arena", boss_display_name(b->kind));
+        }
+    }
     if (in->key_pressed['M'] && s->mode != MODE_REPLAY) {
         // M: the next level in levels.txt, then the test maps, then back to the first level.
         load_level_list(s);
@@ -957,6 +1118,7 @@ static void tick(GameMemory* memory, const TickInput* in) {
     if (s->mode != MODE_NOCLIP) s->eye = player_eye(&s->player);
     if (s->mode != MODE_NOCLIP) movement_sound_events(s, dt, vup_before, grounded_before, chain_before);
     if (s->mode != MODE_NOCLIP) power_sound_events(s);
+    if (s->mode == MODE_PLAY) trials_after_tick(s, dt);
     progress_tick(s, dt);  // Cores into the save slot, warps, the trip back to the hub
 
     f32 speed = player_tangent_speed(&s->player);
@@ -1041,6 +1203,8 @@ static void add_test_sounds(GameState* s, f32 alpha, RenderFrame* out) {
         add_emitter(out, 100 + i, SOUND_HUM, k->pos, k->lin_vel, 0.7f);
     }
 }
+
+#include "game/bosses_draw.cpp"
 
 // Live level editing: when the level's .pak changes on disk (re-exported from Blender and
 // re-baked), reload it in place. The player keeps position and velocity.
@@ -1258,6 +1422,25 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
         }
     }
     power_draw(s, in, out, (f32)((f64)s->ticks * (f64)s->tick_dt));
+    // Goal gates and the best run's ghost (a translucent glowing runner).
+    for (u32 i = 0; i < MAX_ENTITIES && out->mesh_count < RENDER_MAX_MESHES; ++i) {
+        if (!s->gameplay.entities.alive[i] || s->gameplay.entities.items[i].type != ENT_GOAL) continue;
+        const Entity* gate = &s->gameplay.entities.items[i];
+        quat rot = quat_from_to(V3(0, 1, 0), gate->dir);
+        boss_draw_mesh(out, MESH_TORUS, gate->pos, rot, V3(1, 1, 1) * gate->radius, V4(2.4f, 1.9f, 0.4f, 0));
+        boss_draw_mesh(out, MESH_ATMOSPHERE, gate->pos, quat_identity(), V3(1, 1, 1) * gate->radius * 1.2f, V4(1.0f, 0.8f, 0.2f, 1.2f));
+    }
+    if (s->ghost_valid && s->gameplay.trial.has_goal) {
+        GhostSample gs;
+        u32 at = s->gameplay.trial.running ? s->gameplay.trial.ticks : 0;
+        if (ghost_pose(&s->ghost_best, at, &gs)) {
+            for (u32 k = 0; k < 3; ++k) {
+                f32 h = (0.25f + 0.35f * (f32)k) * gs.height;
+                boss_draw_mesh(out, MESH_ATMOSPHERE, gs.pos + gs.up * h, quat_identity(), V3(0.45f, 0.45f, 0.45f), V4(0.4f, 0.9f, 1.0f, 1.6f));
+            }
+        }
+    }
+    draw_bosses(s, e, out, (f32)((f64)s->ticks * (f64)s->tick_dt));
 
     // Debug overlay: contacts and normals of the last tick, ground normal, velocity.
     if (s->overlay) {
@@ -1306,6 +1489,33 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
         if (g.invulnerable > 0.0f && std::fmod(g.invulnerable, 0.2f) < 0.1f) col.w = 0.35f;
         e->draw_text(cx - cw * (f32)strlen(text) * 0.5f, in->screen_height - lh * 3.0f, col, text);
         power_hud(s, in, cx, cw, lh);
+        i32 bi = boss_active_index(&s->gameplay, s->player.pos);
+        if (bi >= 0) {
+            const BossState* b = &g.bosses.bosses[bi];
+            char bar[16];
+            u32 n = 0;
+            for (u32 q = 0; q < 3; ++q) bar[n++] = q < 4 - b->phase ? '#' : '-';
+            bar[n] = 0;
+            str_format(text, sizeof(text), "%s  [%s]", boss_display_name(b->kind), bar);
+            e->draw_text(cx - cw * (f32)strlen(text) * 0.5f, lh * 1.5f + in->hud_top, V4(1, 0.55f, 0.5f, 1), text);
+        }
+        const TrialState& tr = g.trial;
+        if (tr.has_goal) {
+            f32 secs = (f32)tr.ticks * s->tick_dt;
+            const TrialRecord* rec = trial_book_find(&s->trial_book, s->level_name);
+            char best[48] = "best --";
+            if (rec && rec->best_ticks) str_format(best, sizeof(best), "best %.3f (%s)", rec->best_ticks * rec->tick_s, medal_name(rec->medal));
+            str_format(text, sizeof(text), "%s %.3f   gold %.1f  silver %.1f  bronze %.1f   %s%s", tr.finished ? "FINISH" : "TIME", secs,
+                       trial_medal_time(MEDAL_GOLD, tr.gold_s), trial_medal_time(MEDAL_SILVER, tr.gold_s),
+                       trial_medal_time(MEDAL_BRONZE, tr.gold_s), best, s->ghost_valid ? "   ghost on" : "");
+            e->draw_text(cx - cw * (f32)strlen(text) * 0.5f, in->hud_top + lh * 4.5f, tr.finished ? V4(1, 0.9f, 0.4f, 1) : V4(1, 1, 1, 0.95f), text);
+            s->trial_msg_time = maxf(s->trial_msg_time - in->frame_dt, 0.0f);
+            if (s->trial_msg_time > 0.0f) {
+                e->draw_text(cx - cw * (f32)strlen(s->trial_msg) * 0.5f, cy - lh * 6.0f, V4(1, 0.9f, 0.4f, minf(s->trial_msg_time, 1.0f)), s->trial_msg);
+                const char* hint = "R to run again";
+                e->draw_text(cx - cw * (f32)strlen(hint) * 0.5f, cy - lh * 5.0f, V4(1, 1, 1, minf(s->trial_msg_time, 1.0f) * 0.8f), hint);
+            }
+        }
         s->banner_time = maxf(s->banner_time - in->frame_dt, 0.0f);
         if (s->banner_time > 0.0f && s->banner[0]) {
             f32 alpha = minf(s->banner_time, 1.0f);

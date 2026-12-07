@@ -90,6 +90,7 @@ static void slot_write(GameState* s) {
         if (LevelProgress* lp = save_level(sl, here, true))
             lp->shards_best = s->gameplay.shards > lp->shards_best ? s->gameplay.shards : lp->shards_best;
     }
+    sl->trials_size = trial_book_serialize(&s->trial_book, sl->trials, sizeof(sl->trials));
     blob_seal(sl, sizeof(SaveSlot), SAVE_MAGIC, SAVE_VERSION);
     char name[16];
     slot_file_name((u32)s->slot_index, name);
@@ -222,6 +223,10 @@ static void start_slot(GameState* s, u32 index) {
     } else {
         LOGI("save: slot %u, %u Cores, at %s", index + 1, save_total_cores(&s->slot), s->slot.level);
     }
+    // This slot's best times (speed challenges).
+    memset(&s->trial_book, 0, sizeof(s->trial_book));
+    if (s->slot.trials_size && !trial_book_deserialize(&s->trial_book, s->slot.trials, s->slot.trials_size))
+        LOGW("save: best times in slot %u are from another version; starting fresh", index + 1);
     s->slot_index = (i32)index;
     s->settings.last_slot = index;
     settings_save(s);
@@ -415,13 +420,19 @@ static void menu_levels(GameState* s, Ui* u, const UiInput& ui) {
         const LevelProgress* lp = save_level(&s->slot, s->level_names[i], false);
         if (i == 0 || (i32)i == hub || (lp && lp->visited)) list[n++] = i;
     }
-    ui_begin(u, g_engine, ui, &s->focus[MENU_LEVELS], "LEVEL SELECT", n + 1);
+    ui_begin(u, g_engine, ui, &s->focus[MENU_LEVELS], "LEVEL SELECT", n + 1, 56);
     for (u32 r = 0; r < n; ++r) {
         u32 i = list[r];
         const LevelProgress* lp = save_level(&s->slot, s->level_names[i], false);
         char note[48];
         if (lp && lp->cores_total) str_format(note, sizeof(note), "%u / %u Cores", popcount32(lp->cores_mask), lp->cores_total);
         else str_format(note, sizeof(note), "%s", (i32)i == hub ? "hub" : "not visited");
+        const TrialRecord* tr = trial_book_find(&s->trial_book, s->level_names[i]);
+        if (tr && tr->best_ticks) {
+            char with_time[48];
+            str_format(with_time, sizeof(with_time), "%s  %s %.2f s", note, medal_name(tr->medal), (f32)tr->best_ticks * tr->tick_s);
+            str_format(note, sizeof(note), "%s", with_time);
+        }
         if (ui_button(u, s->level_names[i], note)) {
             go_to_level(s, i);
             close_menu(s);
