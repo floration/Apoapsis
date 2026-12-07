@@ -17,6 +17,7 @@
 #include "game/entities.cpp"
 #include "game/enemies.cpp"
 #include "game/bosses.cpp"
+#include "game/trials.cpp"
 #include "game/player_move.cpp"
 #include "game/test_map.cpp"
 #include "physics/collision.cpp"
