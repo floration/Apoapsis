@@ -12,7 +12,7 @@
 #include "game/game_api.h"
 
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 1u
+#define GAME_STATE_LAYOUT 2u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {
@@ -71,6 +71,8 @@ struct GameState {
     vec3 cam_vel;
     f32 yaw, yaw_prev;
     f32 pitch, pitch_prev;
+    f32 pad_yaw_rate, pad_pitch_rate;
+    f32 tick_dt;  // rad/s from the right stick, used to extrapolate the render aim
 
     DemoTuning demo;
     CameraTuning cam;
@@ -205,6 +207,7 @@ static void on_tuning(GameMemory* memory, const char* file, const char* text, u6
 static void tick(GameMemory* memory, const TickInput* in) {
     GameState* s = get_state(memory);
     f32 dt = in->dt;
+    s->tick_dt = dt;
     s->ticks += 1;
 
     s->cube_angle_prev = s->cube_angle;
@@ -222,10 +225,12 @@ static void tick(GameMemory* memory, const TickInput* in) {
         s->yaw -= in->mouse_dx * rad_per_count;
         s->pitch -= in->mouse_dy * rad_per_count;
     }
+    s->pad_yaw_rate = s->pad_pitch_rate = 0.0f;
     if (in->pad.connected) {
-        f32 look = deg_to_rad(c.pad_look_deg_per_s) * dt;
-        s->yaw -= in->pad.right_stick.x * look;
-        s->pitch += in->pad.right_stick.y * look;
+        s->pad_yaw_rate = -in->pad.right_stick.x * deg_to_rad(c.pad_look_deg_per_s);
+        s->pad_pitch_rate = in->pad.right_stick.y * deg_to_rad(c.pad_look_deg_per_s);
+        s->yaw += s->pad_yaw_rate * dt;
+        s->pitch += s->pad_pitch_rate * dt;
     }
     f32 limit = deg_to_rad(c.pitch_limit_deg);
     s->pitch = clampf(s->pitch, -limit, limit);
@@ -270,7 +275,17 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
 
     // Interpolate between the previous and latest tick states.
     out->camera_pos = lerp(s->cam_pos_prev, s->cam_pos, a);
-    out->camera_rot = camera_rotation(lerpf(s->yaw_prev, s->yaw, a), lerpf(s->pitch_prev, s->pitch, a));
+    // Aim: the latest tick's yaw/pitch (not interpolated: that would show it a tick late), with
+    // stick look extrapolated over the part of a tick since then. The engine adds mouse motion
+    // that is newer than the tick right before it records the view.
+    f32 since_tick = a * s->tick_dt;
+    f32 limit = deg_to_rad(s->cam.pitch_limit_deg);
+    out->camera_basis = quat_identity();
+    out->camera_yaw = s->yaw + s->pad_yaw_rate * since_tick;
+    out->camera_pitch = clampf(s->pitch + s->pad_pitch_rate * since_tick, -limit, limit);
+    out->look_rad_per_count = deg_to_rad(s->cam.mouse_deg_per_count * s->cam.mouse_sensitivity);
+    out->pitch_limit_rad = limit;
+    out->camera_rot = camera_rotation(out->camera_yaw, out->camera_pitch);
     out->fov_x_deg = s->cam.fov_deg;
     out->near_z = s->cam.near_z;
     f32 sy = deg_to_rad(d.sun_yaw_deg), sp = deg_to_rad(d.sun_pitch_deg);

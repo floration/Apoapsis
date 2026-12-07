@@ -290,6 +290,17 @@ static void find_paths(Paths* p) {
 
 // ---------------------------------------------------------------------------------------------
 
+// Moves raw mouse motion into the input accumulator (where the next tick will consume it) and
+// remembers when the oldest not-yet-displayed report arrived, for the latency stats.
+static void take_raw_mouse(RawMouse* m, InputAccum* input, i64* oldest_pending) {
+    f32 dx, dy, wheel;
+    i64 first_at;
+    if (!raw_mouse_take(m, &dx, &dy, &wheel, &first_at)) return;
+    input_mouse_delta(input, dx, dy);
+    input->mouse_wheel += wheel;
+    if (first_at && (*oldest_pending == 0 || first_at < *oldest_pending)) *oldest_pending = first_at;
+}
+
 struct TuningForward {
     GameModule* game;
     GameMemory* memory;
@@ -490,10 +501,24 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     perf_reset(&perf, last_time, 0);
     const f64 PERF_LOG_SECONDS = 5.0;
 
-    while (!window.quit_requested) {
-        win32_window_pump(&window);
-        if (window.quit_requested) break;
+    RawMouse raw_mouse;
+    raw_mouse_start(&raw_mouse);
+    window.raw_mouse = &raw_mouse;
+    i64 pending_motion_since = 0;  // QPC of the oldest mouse report not yet shown on screen
+    bool was_focused = !window.focused;
 
+    while (!window.quit_requested) {
+        // 1. Wait for the GPU and acquire an image FIRST: waiting here costs no latency because
+        //    nothing has been read yet. Everything after this is on the input-to-screen path.
+        bool drawing = renderer_begin_frame(renderer, window.width, window.height);
+        win32_window_pump(&window);
+
+        // Run the game thread above normal priority while focused (Quark "PRIORITIZE GAME").
+        if (window.focused != was_focused) {
+            was_focused = window.focused;
+            SetPriorityClass(GetCurrentProcess(), window.focused ? ABOVE_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
+            SetThreadPriority(GetCurrentThread(), window.focused ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_NORMAL);
+        }
         // Engine hotkeys (read from the same accumulator the game uses, without consuming it).
         if (input.frame_pressed[VK_ESCAPE]) win32_set_mouse_capture(&window, false);
         if (input.frame_pressed[VK_F11]) win32_toggle_fullscreen(&window);
@@ -530,6 +555,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
             fps_frames = 0;
         }
 
+        // Mouse motion so far goes to the next tick.
+        take_raw_mouse(&raw_mouse, &input, &pending_motion_since);
+
         // Fixed 128 Hz simulation.
         u32 ticks = 0;
         if (!paused) {
@@ -554,6 +582,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
                         &renderer->mem);
         memset(render_frame, 0, sizeof(RenderFrame));
         render_frame->camera_rot = quat_identity();
+        render_frame->camera_basis = quat_identity();
         render_frame->fov_x_deg = 90;
         render_frame->near_z = 0.1f;
         if (game.dll) {
@@ -569,7 +598,31 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
             fi.mouse_captured = window.mouse_captured ? 1 : 0;
             game.exports.frame(&game_memory, &fi, render_frame);
         }
-        renderer_draw_frame(renderer, render_frame, &g_dd, window.width, window.height);
+        // 2. CPU late latch: read the mouse once more, as late as possible, and aim the camera with
+        //    everything that arrived since the latest tick. The counts stay queued for the next
+        //    tick, so the simulation sees exactly the same motion one tick later.
+        take_raw_mouse(&raw_mouse, &input, &pending_motion_since);
+        LARGE_INTEGER latch_qpc;
+        QueryPerformanceCounter(&latch_qpc);
+        f32 yaw = render_frame->camera_yaw, pitch = render_frame->camera_pitch;
+        if (render_frame->look_rad_per_count > 0.0f && window.mouse_captured) {
+            yaw -= input.mouse_dx * render_frame->look_rad_per_count;
+            pitch = clampf(pitch - input.mouse_dy * render_frame->look_rad_per_count, -render_frame->pitch_limit_rad,
+                           render_frame->pitch_limit_rad);
+        }
+        if (game.dll)
+            render_frame->camera_rot = quat_normalize(render_frame->camera_basis * quat_axis_angle(V3(0, 1, 0), yaw) *
+                                                      quat_axis_angle(V3(1, 0, 0), pitch));
+        if (drawing && pending_motion_since) {
+            perf_motion(&perf, (f64)(latch_qpc.QuadPart - pending_motion_since) * 1000.0 / (f64)g_qpc_freq.QuadPart);
+            pending_motion_since = 0;
+        }
+        if (drawing) renderer_draw_frame(renderer, render_frame, &g_dd);
+        if (drawing) {
+            LARGE_INTEGER submitted;
+            QueryPerformanceCounter(&submitted);
+            perf_submit(&perf, (f64)(submitted.QuadPart - latch_qpc.QuadPart) * 1000.0 / (f64)g_qpc_freq.QuadPart);
+        }
         if (window.width == 0 || window.height == 0) Sleep(10);  // minimised
         if (load_test) Sleep(60);                                 // simulate a heavy frame
         frame_count += 1;
@@ -580,13 +633,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
             f64 span = now - perf.start;
             LOGI("perf: %.0f fps avg | frame ms avg %.3f min %.3f max %.3f | hitches >8ms %u >16ms %u >33ms %u | "
                  "ticks %u (%.1f/s) dropped %llu | %s, %u image(s), %u frame(s) in flight | gpu mem %.1f/%.1f MB | "
-                 "debug lines %u text verts %u%s",
+                 "debug lines %u text verts %u%s | input: oldest new motion at latch avg %.3f ms max %.3f ms (%u frames), latch to present call avg %.3f ms",
                  perf.frames / span, perf.sum_ms / (perf.frames ? perf.frames : 1), perf.min_ms, perf.max_ms,
                  perf.over_8ms, perf.over_16ms, perf.over_33ms, perf.ticks, perf.ticks / span,
                  (unsigned long long)(clock.dropped_ticks - perf.dropped_at_start),
                  renderer_present_mode_name(renderer->present_mode), renderer->image_count, renderer->frames_in_flight,
                  renderer->mem.bytes_used / (1024.0 * 1024.0), renderer->mem.bytes_reserved / (1024.0 * 1024.0),
-                 g_dd.line_count, g_dd.text_count, g_dd.dropped ? " (debug draw OVERFLOW)" : "");
+                 g_dd.line_count, g_dd.text_count, g_dd.dropped ? " (debug draw OVERFLOW)" : "",
+                 perf.motion_frames ? perf.motion_sum_ms / perf.motion_frames : 0.0, perf.motion_max_ms, perf.motion_frames,
+                 perf.frames ? perf.submit_sum_ms / perf.frames : 0.0);
             perf_reset(&perf, now, clock.dropped_ticks);
         }
 
@@ -604,6 +659,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
 
     LOGI("Shutting down (window closed after %.1f s, %llu frames, %llu ticks)", now_seconds() - session_start,
          (unsigned long long)frame_count, (unsigned long long)tick_index);
+    raw_mouse_stop(&raw_mouse);
+    window.raw_mouse = nullptr;
     renderer_shutdown(renderer);
     game_module_unload(&game);
     win32_window_destroy(&window);

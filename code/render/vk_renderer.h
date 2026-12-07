@@ -51,8 +51,12 @@ struct Renderer {
     VkImageView image_views[MAX_SWAPCHAIN_IMAGES];
     VkSemaphore render_done[MAX_SWAPCHAIN_IMAGES];
     VkPresentModeKHR wanted_present_mode;  // IMMEDIATE by default (lowest latency, may tear)
+    u32 pending_frames_in_flight;           // F3 pressed mid-frame
     u32 frames_in_flight;                  // 1 by default: the CPU never runs ahead of the GPU
     bool swapchain_dirty;
+    bool frame_open;  // begin_frame succeeded and draw_frame has not run yet
+    bool acquire_suboptimal;
+    u32 image_index;
 
     VkSampleCountFlagBits samples;
     VkFormat depth_format;
@@ -99,6 +103,11 @@ void renderer_mark_resized(Renderer* r);
 // Recompiled SPIR-V on disk is picked up here (pipelines rebuilt; old ones kept on failure).
 void renderer_check_shader_reload(Renderer* r);
 
-void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw* dd, u32 width, u32 height);
+// Waits for the GPU to finish this frame slot's previous frame and acquires a swapchain image.
+// Call it BEFORE reading input, so the wait never ages the aim. Returns false when nothing can be
+// drawn this frame (minimised, or the swapchain is being recreated).
+bool renderer_begin_frame(Renderer* r, u32 width, u32 height);
+// Records, submits and presents. Does nothing unless renderer_begin_frame returned true.
+void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw* dd);
 
 const char* renderer_present_mode_name(VkPresentModeKHR mode);

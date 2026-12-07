@@ -41,6 +41,10 @@ Every build also runs the headless test suite (`apoapsis.exe --test`), and every
 | F5, F6 | pause the simulation, step one tick |
 | F8 | load test: adds 60 ms per frame to show the tick loop never spirals |
 
+## Latency
+
+The frame loop follows the ideas in the owner's Quark latency report: the CPU waits for the GPU *before* reading input (never after), the mouse is summed by a TIME_CRITICAL raw-input thread, and the camera aim is latched from the newest mouse counts right before the view is recorded (so look is not held back by the 128 Hz tick or by interpolation). Defaults: IMMEDIATE present, 2 swapchain images, 1 frame in flight, process ABOVE_NORMAL and game thread HIGHEST while focused. The perf lines in the log report how old the oldest new mouse report was when the aim was latched.
+
 ## Logs
 
 Every launch writes `logs\session_<date>_<time>.log` and a copy at `logs\latest.log` (the newest 30 sessions are kept). A session log has the build and commit, OS, CPU, RAM, displays and GPU; the test results; every Vulkan validation message; every key and mouse-button press, focus, resize, fullscreen and hotkey change; hot reloads; a performance summary every 5 seconds (fps, frame-time min/avg/max, hitches, ticks, dropped ticks, present mode, GPU memory); a gameplay snapshot every 5 seconds; and the shutdown summary. If the game crashes, the log ends with a symbolised call stack and a `.dmp` minidump is written next to it (`apoapsis.exe --crash-test` checks this). `apoapsis.exe --test` writes `logs\headless_tests.log`.

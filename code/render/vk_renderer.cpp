@@ -809,6 +809,10 @@ void renderer_set_frames_in_flight(Renderer* r, u32 count) {
     if (count < 1) count = 1;
     if (count > MAX_FRAMES_IN_FLIGHT) count = MAX_FRAMES_IN_FLIGHT;
     if (count == r->frames_in_flight) return;
+    if (r->frame_open) {
+        r->pending_frames_in_flight = count;  // applied after this frame is presented
+        return;
+    }
     // Drain the GPU so every frame slot's fence and staging space is free before re-slotting.
     vkDeviceWaitIdle(r->device);
     for (u32 i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) ring_retire_frame(&r->uploader.ring, i);
@@ -841,27 +845,39 @@ static void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags
     vkCmdPipelineBarrier2(cmd, &dep);
 }
 
-void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw* dd, u32 width, u32 height) {
-    if (width == 0 || height == 0) return;  // minimised
+bool renderer_begin_frame(Renderer* r, u32 width, u32 height) {
+    r->frame_open = false;
+    if (width == 0 || height == 0) return false;  // minimised
     if (r->swapchain_dirty || r->extent.width != width || r->extent.height != height) {
-        if (!create_swapchain(r, width, height)) return;
+        if (!create_swapchain(r, width, height)) return false;
     }
 
+    // Wait for this slot's previous frame before the caller reads input: any wait here happens
+    // before the aim is sampled, so it costs no latency (Quark "LOW LATENCY").
     FrameResources* f = &r->frames[r->frame_slot];
     vkWaitForFences(r->device, 1, &f->fence, VK_TRUE, UINT64_MAX);
     ring_retire_frame(&r->uploader.ring, r->frame_slot);
 
-    u32 image_index = 0;
-    VkResult acquire =
-        vkAcquireNextImageKHR(r->device, r->swapchain, UINT64_MAX, f->image_acquired, VK_NULL_HANDLE, &image_index);
+    VkResult acquire = vkAcquireNextImageKHR(r->device, r->swapchain, UINT64_MAX, f->image_acquired, VK_NULL_HANDLE,
+                                             &r->image_index);
     if (acquire == VK_ERROR_OUT_OF_DATE_KHR) {
         r->swapchain_dirty = true;
-        return;
+        return false;
     }
     if (acquire != VK_SUCCESS && acquire != VK_SUBOPTIMAL_KHR) {
         LOGE("vkAcquireNextImageKHR failed (%d)", (int)acquire);
-        return;
+        return false;
     }
+    r->acquire_suboptimal = acquire == VK_SUBOPTIMAL_KHR;
+    r->frame_open = true;
+    return true;
+}
+
+void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw* dd) {
+    if (!r->frame_open) return;
+    r->frame_open = false;
+    FrameResources* f = &r->frames[r->frame_slot];
+    u32 image_index = r->image_index;
     vkResetFences(r->device, 1, &f->fence);
     vkResetCommandPool(r->device, f->pool, 0);
 
@@ -1003,11 +1019,16 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
     present.pSwapchains = &r->swapchain;
     present.pImageIndices = &image_index;
     VkResult presented = vkQueuePresentKHR(r->queue, &present);
-    if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR || acquire == VK_SUBOPTIMAL_KHR)
+    if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR || r->acquire_suboptimal)
         r->swapchain_dirty = true;
     else if (presented != VK_SUCCESS)
         LOGE("vkQueuePresentKHR failed (%d)", (int)presented);
 
     r->frame_slot = (r->frame_slot + 1) % r->frames_in_flight;
     r->frame_number += 1;
+    if (r->pending_frames_in_flight) {
+        u32 count = r->pending_frames_in_flight;
+        r->pending_frames_in_flight = 0;
+        renderer_set_frames_in_flight(r, count);
+    }
 }

@@ -65,7 +65,9 @@ struct PerfWindow {
     u32 over_8ms, over_16ms, over_33ms;  // hitches
     u32 ticks;
     u64 dropped_at_start;
-    f64 mouse_counts;
+    f64 motion_sum_ms, motion_max_ms;  // age of the oldest new mouse report when the aim was latched
+    u32 motion_frames;
+    f64 submit_sum_ms;                  // latch -> vkQueuePresentKHR returned
 };
 
 static void perf_reset(PerfWindow* p, f64 now, u64 dropped) {
@@ -74,6 +76,14 @@ static void perf_reset(PerfWindow* p, f64 now, u64 dropped) {
     p->min_ms = 1e9;
     p->dropped_at_start = dropped;
 }
+
+static void perf_motion(PerfWindow* p, f64 age_ms) {
+    p->motion_sum_ms += age_ms;
+    if (age_ms > p->motion_max_ms) p->motion_max_ms = age_ms;
+    p->motion_frames += 1;
+}
+
+static void perf_submit(PerfWindow* p, f64 ms) { p->submit_sum_ms += ms; }
 
 static void perf_frame(PerfWindow* p, f64 frame_ms, u32 ticks) {
     p->frames += 1;

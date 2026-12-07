@@ -12,7 +12,9 @@ static Win32Window* g_window;  // the WndProc needs to reach the one window
 void win32_set_mouse_capture(Win32Window* w, bool capture) {
     if (capture == w->mouse_captured) return;
     w->mouse_captured = capture;
-    LOGI("input: mouse %s", capture ? "captured" : "released");    if (capture) {
+    LOGI("input: mouse %s", capture ? "captured" : "released");
+    if (w->raw_mouse) InterlockedExchange(&w->raw_mouse->capture, capture ? 1 : 0);
+    if (capture) {
         RECT rc;
         GetClientRect(w->hwnd, &rc);
         MapWindowPoints(w->hwnd, nullptr, (POINT*)&rc, 2);
@@ -39,32 +41,21 @@ void win32_toggle_fullscreen(Win32Window* w) {
                          mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
             w->fullscreen = true;
             LOGI("window: borderless fullscreen %ldx%ld", mi.rcMonitor.right - mi.rcMonitor.left,
-                 mi.rcMonitor.bottom - mi.rcMonitor.top);        }
+                 mi.rcMonitor.bottom - mi.rcMonitor.top);
+        }
     } else {
         SetWindowLongW(w->hwnd, GWL_STYLE, (LONG)(style | WS_OVERLAPPEDWINDOW));
         SetWindowPlacement(w->hwnd, &w->windowed_placement);
         SetWindowPos(w->hwnd, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         w->fullscreen = false;
-        LOGI("window: windowed");    }
+        LOGI("window: windowed");
+    }
     if (w->mouse_captured) {
         // Re-clip to the new client rectangle.
         w->mouse_captured = false;
         win32_set_mouse_capture(w, true);
     }
-}
-
-static void handle_raw_input(Win32Window* w, HRAWINPUT handle) {
-    alignas(8) u8 buffer[sizeof(RAWINPUT) + 64];
-    UINT size = sizeof(buffer);
-    if (GetRawInputData(handle, RID_INPUT, buffer, &size, sizeof(RAWINPUTHEADER)) == (UINT)-1) return;
-    RAWINPUT* raw = (RAWINPUT*)buffer;
-    if (raw->header.dwType != RIM_TYPEMOUSE) return;
-    const RAWMOUSE& m = raw->data.mouse;
-    // Relative motion only: unaccelerated counts straight from the device. Absolute devices
-    // (remote desktop, tablets) are ignored for look.
-    if (!(m.usFlags & MOUSE_MOVE_ABSOLUTE) && w->mouse_captured) input_mouse_delta(w->input, (f32)m.lLastX, (f32)m.lLastY);
-    if (m.usButtonFlags & RI_MOUSE_WHEEL) w->input->mouse_wheel += (f32)(SHORT)m.usButtonData / (f32)WHEEL_DELTA;
 }
 
 static void handle_key(Win32Window* w, WPARAM vk, LPARAM lparam, bool down) {
@@ -75,7 +66,8 @@ static void handle_key(Win32Window* w, WPARAM vk, LPARAM lparam, bool down) {
     char name[64];
     if (!GetKeyNameTextW((LONG)lparam, wname, 64)) wsprintfW(wname, L"vk 0x%02X", (u32)vk);
     WideCharToMultiByte(CP_UTF8, 0, wname, -1, name, sizeof(name), nullptr, nullptr);
-    LOGI("input: key %s %s", name, down ? "down" : "up");    u32 code = (u32)vk;
+    LOGI("input: key %s %s", name, down ? "down" : "up");
+    u32 code = (u32)vk;
     // Split generic modifier codes into left/right using the scan code / extended bit, but
     // also keep the generic code so either works.
     if (code == VK_SHIFT) {
@@ -103,19 +95,22 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
             if (wparam == SIZE_MINIMIZED) LOGI("window: minimised");
             else if (w->width == 0 && LOWORD(lparam) != 0) LOGI("window: restored");
             w->width = LOWORD(lparam);
-            w->height = HIWORD(lparam);            w->resized = true;
+            w->height = HIWORD(lparam);
+            w->resized = true;
             return 0;
         }
         case WM_DPICHANGED: {
             w->dpi = HIWORD(wparam);
-            LOGI("window: DPI changed to %u (%u%%)", w->dpi, w->dpi * 100 / 96);            const RECT* suggested = (const RECT*)lparam;
+            LOGI("window: DPI changed to %u (%u%%)", w->dpi, w->dpi * 100 / 96);
+            const RECT* suggested = (const RECT*)lparam;
             SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
                          suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
             return 0;
         }
         case WM_ACTIVATEAPP:
             w->focused = wparam != 0;
-            LOGI("window: %s focus", w->focused ? "gained" : "lost");            if (!w->focused) {
+            LOGI("window: %s focus", w->focused ? "gained" : "lost");
+            if (!w->focused) {
                 win32_set_mouse_capture(w, false);
                 input_release_all(w->input);
             }
@@ -124,9 +119,6 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
             win32_set_mouse_capture(w, false);
             input_release_all(w->input);
             return 0;
-        case WM_INPUT:
-            handle_raw_input(w, (HRAWINPUT)lparam);
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
         case WM_KEYDOWN:
         case WM_KEYUP:
             handle_key(w, wparam, lparam, msg == WM_KEYDOWN);
@@ -149,15 +141,18 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                 return 0;  // the capturing click is not a game click
             }
             LOGI("input: left mouse %s", msg == WM_LBUTTONDOWN ? "down" : "up");
-            input_key_event(w->input, VK_LBUTTON, msg == WM_LBUTTONDOWN);            return 0;
+            input_key_event(w->input, VK_LBUTTON, msg == WM_LBUTTONDOWN);
+            return 0;
         case WM_RBUTTONDOWN:
         case WM_RBUTTONUP:
             LOGI("input: right mouse %s", msg == WM_RBUTTONDOWN ? "down" : "up");
-            input_key_event(w->input, VK_RBUTTON, msg == WM_RBUTTONDOWN);            return 0;
+            input_key_event(w->input, VK_RBUTTON, msg == WM_RBUTTONDOWN);
+            return 0;
         case WM_MBUTTONDOWN:
         case WM_MBUTTONUP:
             LOGI("input: middle mouse %s", msg == WM_MBUTTONDOWN ? "down" : "up");
-            input_key_event(w->input, VK_MBUTTON, msg == WM_MBUTTONDOWN);            return 0;
+            input_key_event(w->input, VK_MBUTTON, msg == WM_MBUTTONDOWN);
+            return 0;
         case WM_XBUTTONDOWN:
         case WM_XBUTTONUP:
             input_key_event(w->input, GET_XBUTTON_WPARAM(wparam) == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2,
@@ -197,11 +192,6 @@ bool win32_window_create(Win32Window* w, HINSTANCE instance, const wchar_t* titl
     if (!w->hwnd) return false;
     w->dpi = GetDpiForWindow(w->hwnd);
 
-    RAWINPUTDEVICE rid = {};
-    rid.usUsagePage = 0x01;  // generic desktop
-    rid.usUsage = 0x02;      // mouse
-    rid.hwndTarget = w->hwnd;
-    if (!RegisterRawInputDevices(&rid, 1, sizeof(rid))) LOGW("RegisterRawInputDevices failed; mouse look disabled");
 
     ShowWindow(w->hwnd, SW_SHOW);
     RECT client;
@@ -236,6 +226,89 @@ void win32_window_pump(Win32Window* w) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Raw mouse thread (T-002, latency)
+
+static LRESULT CALLBACK raw_mouse_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == WM_INPUT) {
+        RawMouse* m = (RawMouse*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        alignas(8) u8 buffer[sizeof(RAWINPUT) + 64];
+        UINT size = sizeof(buffer);
+        if (m && GetRawInputData((HRAWINPUT)lparam, RID_INPUT, buffer, &size, sizeof(RAWINPUTHEADER)) != (UINT)-1) {
+            const RAWINPUT* raw = (const RAWINPUT*)buffer;
+            if (raw->header.dwType == RIM_TYPEMOUSE) {
+                const RAWMOUSE& rm = raw->data.mouse;
+                InterlockedIncrement(&m->total_reports);
+                bool moved = !(rm.usFlags & MOUSE_MOVE_ABSOLUTE) && (rm.lLastX || rm.lLastY);
+                bool wheel = (rm.usButtonFlags & RI_MOUSE_WHEEL) != 0;
+                if (m->capture && (moved || wheel)) {
+                    LARGE_INTEGER now;
+                    QueryPerformanceCounter(&now);
+                    InterlockedCompareExchange64(&m->first_at, now.QuadPart, 0);
+                    if (moved) {
+                        InterlockedAdd64(&m->dx, rm.lLastX);
+                        InterlockedAdd64(&m->dy, rm.lLastY);
+                    }
+                    if (wheel) InterlockedAdd64(&m->wheel, (SHORT)rm.usButtonData);
+                    InterlockedIncrement(&m->reports);
+                }
+            }
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+static DWORD WINAPI raw_mouse_thread(void* param) {
+    RawMouse* m = (RawMouse*)param;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    WNDCLASSEXW wc = {sizeof(wc)};
+    wc.lpfnWndProc = raw_mouse_proc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"ApoapsisRawMouse";
+    RegisterClassExW(&wc);
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+    if (!hwnd) return 1;
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)m);
+    RAWINPUTDEVICE rid = {};
+    rid.usUsagePage = 0x01;           // generic desktop
+    rid.usUsage = 0x02;               // mouse
+    rid.dwFlags = RIDEV_INPUTSINK;    // delivered here even though this window is never foreground
+    rid.hwndTarget = hwnd;
+    if (!RegisterRawInputDevices(&rid, 1, sizeof(rid))) LOGW("RegisterRawInputDevices failed; mouse look disabled");
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+    rid.dwFlags = RIDEV_REMOVE;
+    rid.hwndTarget = nullptr;
+    RegisterRawInputDevices(&rid, 1, sizeof(rid));
+    DestroyWindow(hwnd);
+    return 0;
+}
+
+bool raw_mouse_start(RawMouse* m) {
+    memset((void*)m, 0, sizeof(*m));
+    m->thread = CreateThread(nullptr, 0, raw_mouse_thread, m, 0, &m->thread_id);
+    if (!m->thread) LOGW("raw mouse thread could not start");
+    else LOGI("raw mouse thread started (TIME_CRITICAL)");
+    return m->thread != nullptr;
+}
+
+void raw_mouse_stop(RawMouse* m) {
+    if (!m->thread) return;
+    PostThreadMessageW(m->thread_id, WM_QUIT, 0, 0);
+    WaitForSingleObject(m->thread, 2000);
+    CloseHandle(m->thread);
+    m->thread = nullptr;
+}
+
+bool raw_mouse_take(RawMouse* m, f32* dx, f32* dy, f32* wheel_notches, i64* first_at_qpc) {
+    if (InterlockedExchange(&m->reports, 0) == 0) return false;
+    *dx = (f32)InterlockedExchange64(&m->dx, 0);
+    *dy = (f32)InterlockedExchange64(&m->dy, 0);
+    *wheel_notches = (f32)InterlockedExchange64(&m->wheel, 0) / (f32)WHEEL_DELTA;
+    *first_at_qpc = InterlockedExchange64(&m->first_at, 0);
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------

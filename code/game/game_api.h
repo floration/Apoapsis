@@ -10,7 +10,7 @@
 #include "core/core_math.h"
 #include "core/core_types.h"
 
-#define GAME_API_VERSION 1u
+#define GAME_API_VERSION 2u
 
 // ---------------------------------------------------------------------------------------------
 // Input, sampled once per fixed tick.
@@ -77,7 +77,16 @@ struct DrawMesh {
 
 struct RenderFrame {
     vec3 camera_pos;
-    quat camera_rot;   // camera looks down its local -Z
+    // The camera's orientation is camera_basis * yaw about local +Y * pitch about local +X; the
+    // camera looks down its local -Z. The engine builds it at the last moment before the view is
+    // recorded, adding mouse motion that arrived after the game's latest tick (the CPU late
+    // latch), so the aim on screen is as fresh as the newest raw mouse report.
+    quat camera_basis;        // body frame (identity while "up" is world +Y)
+    f32 camera_yaw;           // radians, as of the latest tick plus any extrapolation the game wants
+    f32 camera_pitch;         // radians
+    f32 look_rad_per_count;   // mouse counts -> radians (0 disables the late latch)
+    f32 pitch_limit_rad;
+    quat camera_rot;          // filled in by the engine
     f32 fov_x_deg;     // horizontal FOV
     f32 near_z;
     vec3 sun_dir;      // unit vector pointing toward the sun

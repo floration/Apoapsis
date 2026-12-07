@@ -5,6 +5,8 @@
 #include "platform/input_accum.h"
 #include "platform/win32_include.h"
 
+struct RawMouse;
+
 struct Win32Window {
     HINSTANCE instance;
     HWND hwnd;
@@ -17,6 +19,7 @@ struct Win32Window {
     u32 dpi;
     u32 width, height;  // client area, pixels
     InputAccum* input;
+    RawMouse* raw_mouse;
 };
 
 bool win32_window_create(Win32Window* w, HINSTANCE instance, const wchar_t* title, u32 logical_width,
@@ -25,6 +28,25 @@ void win32_window_destroy(Win32Window* w);
 void win32_window_pump(Win32Window* w);  // processes all pending messages
 void win32_toggle_fullscreen(Win32Window* w);
 void win32_set_mouse_capture(Win32Window* w, bool capture);
+
+// Raw mouse on its own thread (Quark-style): reports are summed into atomics by a
+// TIME_CRITICAL thread that owns a message-only window, so the game thread never pumps
+// mouse messages and can read the motion as late as it likes, as often as it likes.
+struct RawMouse {
+    HANDLE thread;
+    DWORD thread_id;
+    volatile LONG64 dx, dy;
+    volatile LONG64 wheel;      // WHEEL_DELTA units
+    volatile LONG reports;
+    volatile LONG64 first_at;   // QPC of the first report since the last take, 0 if none
+    volatile LONG capture;      // counts are only kept while the game owns the mouse
+    volatile LONG total_reports;
+};
+
+bool raw_mouse_start(RawMouse* m);
+void raw_mouse_stop(RawMouse* m);
+// Takes the motion since the last take. Returns false if there was none.
+bool raw_mouse_take(RawMouse* m, f32* dx, f32* dy, f32* wheel_notches, i64* first_at_qpc);
 
 // XInput, loaded at runtime from xinput1_4.dll (no import library needed).
 typedef DWORD WINAPI XInputGetStateFn(DWORD index, XINPUT_STATE* state);
