@@ -6,3 +6,4 @@
 # Source art, audio and exports live in Git LFS.
 assets_src/** filter=lfs diff=lfs merge=lfs -text
 assets_src/README.md !filter !diff !merge text
+assets_src/levels/levels.txt !filter !diff !merge text

@@ -1,0 +1,4 @@
+# Blender levels in play order (names of assets_src/levels/<name>.glb). The game starts on the
+# first; M steps through them, then the built-in test maps. build.bat copies this file to assets/levels.
+garden
+garden2
