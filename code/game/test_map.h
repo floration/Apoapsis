@@ -17,7 +17,8 @@ enum MapKind : u32 {
 };
 
 struct MapBox {
-    u32 mesh;    // MESH_CUBE (half = half extents) or MESH_SPHERE (half.x = radius)
+    u32 mesh;    // MESH_CUBE (half = half extents), MESH_SPHERE / MESH_TORUS (half.x = radius)
+    i32 kin;     // moving platform index (pose from TestMap::kin), -1 if static
     vec3 center, half;
     quat rot;
     vec4 color;  // linear RGB; a = checker strength in the shader
@@ -40,6 +41,7 @@ struct TestMap {
     f32 spawn_yaw;
     bool has_gravity;      // false: uniform default gravity along -Y
     GravityWorld gravity;
+    KinSet kin;  // moving platforms
 };
 
 // Fills the map and the collision world.

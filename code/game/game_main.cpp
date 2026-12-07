@@ -25,7 +25,7 @@
 #endif
 
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 4u
+#define GAME_STATE_LAYOUT 5u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {
@@ -206,6 +206,7 @@ static void build_world(GameState* s) {
     map_build(s->map_id, &s->map, &s->world);
     s->sim.coll = &s->world;
     s->sim.grav = s->map.has_gravity ? &s->map.gravity : nullptr;
+    s->sim.kin = s->map.kin.count ? &s->map.kin : nullptr;
     s->sim.spawn_pos = s->map.spawn_pos;
     s->sim.spawn_yaw = s->map.spawn_yaw;
     LOGI("map %s: %u pieces, %u collision triangles, %u gravity fields%s", map_name(s->map_id), s->map.count, s->world.count, s->map.has_gravity ? s->map.gravity.count : 0,
@@ -624,6 +625,10 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
         DrawMesh* d = &out->meshes[out->mesh_count++];
         d->mesh = b->mesh;
         d->model = mat4_trs(b->center, b->rot, b->mesh == MESH_CUBE ? b->half * 2.0f : b->half);
+        if (b->kin >= 0 && (u32)b->kin < s->map.kin.count) {
+            const KinBody* k = &s->map.kin.b[b->kin];
+            d->model = mat4_trs(k->pos, k->rot, b->half * 2.0f);
+        }
         vec4 c = test_map_color(b, &s->move);
         c.w *= sc.checker;
         d->color = c;

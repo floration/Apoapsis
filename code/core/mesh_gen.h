@@ -46,3 +46,39 @@ inline u32 icosphere_build(u32 subdiv, vec3* out) {
 
 #define ICOSPHERE_SUBDIV 4
 #define ICOSPHERE_VERTS 15360  // icosphere_vertex_count(4)
+
+// Torus around the Y axis: the tube's centre circle has radius 1 in the XZ plane and the tube
+// radius is TORUS_MINOR. Triangle list (counter-clockwise from outside) plus smooth normals.
+#define TORUS_MINOR 0.3f
+#define TORUS_SEG_U 48
+#define TORUS_SEG_V 16
+#define TORUS_VERTS (TORUS_SEG_U * TORUS_SEG_V * 6)
+
+inline void torus_point(f32 u, f32 v, vec3* p, vec3* n) {
+    f32 cu = std::cos(u), su = std::sin(u), cv = std::cos(v), sv = std::sin(v);
+    f32 ring = 1.0f + TORUS_MINOR * cv;
+    *p = V3(ring * cu, TORUS_MINOR * sv, ring * su);
+    *n = V3(cv * cu, sv, cv * su);
+}
+
+inline u32 torus_build(vec3* pos, vec3* nrm) {
+    u32 k = 0;
+    for (u32 i = 0; i < TORUS_SEG_U; ++i) {
+        for (u32 j = 0; j < TORUS_SEG_V; ++j) {
+            f32 u0 = TAU32 * (f32)i / TORUS_SEG_U, u1 = TAU32 * (f32)(i + 1) / TORUS_SEG_U;
+            f32 v0 = TAU32 * (f32)j / TORUS_SEG_V, v1 = TAU32 * (f32)(j + 1) / TORUS_SEG_V;
+            vec3 p[4], n[4];
+            torus_point(u0, v0, &p[0], &n[0]);
+            torus_point(u0, v1, &p[1], &n[1]);
+            torus_point(u1, v1, &p[2], &n[2]);
+            torus_point(u1, v0, &p[3], &n[3]);
+            const u32 order[6] = {0, 1, 2, 0, 2, 3};
+            for (u32 o = 0; o < 6; ++o) {
+                pos[k] = p[order[o]];
+                nrm[k] = n[order[o]];
+                k += 1;
+            }
+        }
+    }
+    return k;
+}

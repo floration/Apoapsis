@@ -10,7 +10,7 @@
 #include "core/core_math.h"
 #include "core/core_types.h"
 
-#define GAME_API_VERSION 4u
+#define GAME_API_VERSION 5u
 
 // ---------------------------------------------------------------------------------------------
 // Input, sampled once per fixed tick.
@@ -65,6 +65,7 @@ struct TickInput {
 enum MeshId : u32 {
     MESH_CUBE = 0,    // unit cube centred on the origin
     MESH_SPHERE,      // unit-radius icosphere (core/mesh_gen.h), smooth normals
+    MESH_TORUS,       // ring of radius 1 around Y, tube radius TORUS_MINOR (core/mesh_gen.h)
     MESH_COUNT,
 };
 

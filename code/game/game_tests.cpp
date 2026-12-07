@@ -791,7 +791,48 @@ static void test_planet_transfer(TestContext* t) {
     TEST_CHECK(t, s.respawns == 0);
 }
 
+// Standing on a moving platform carries you; jumping off keeps its velocity.
+static void test_platforms(TestContext* t) {
+    MoveTuning m = test_tuning();
+    world_floor(&g_tw);
+    static KinSet ks;
+    ks.count = 0;
+    KinBody* k = &ks.b[ks.count++];
+    *k = {};
+    k->motion = KIN_SLIDE;
+    k->center0 = V3(0, 1, 0);
+    k->rot0 = quat_identity();
+    k->half = V3(2, 0.25f, 2);
+    k->axis = V3(1, 0, 0);
+    k->amplitude = 4;
+    k->period = 8;
+    k->first_tri = g_tw.count;
+    g_tw.current_body = 0;
+    coll_add_box(&g_tw, k->center0, k->half, k->rot0);
+    g_tw.current_body = -1;
+    SimWorld world = {&g_tw, nullptr, V3(0, 1.27f, 0), 0, &ks};
+    PlayerState s = {};
+    player_spawn(&s, V3(0, 1.27f, 0), 0, &m);
+    PlayerCmd c = cmd_none();
+    f32 max_dx = 0, offset = 0;
+    for (u32 i = 0; i < 2000; ++i) {
+        sim_step(&s, &c, &m, &world, TICK, nullptr);
+        if (i == 500) offset = s.pos.x - k->pos.x;  // landing on it while it moves slides you a little first
+        if (i > 500) {
+            TEST_CHECK(t, (s.flags & PF_GROUNDED) && s.ground_body == 0);
+            max_dx = maxf(max_dx, absf(s.pos.x - k->pos.x - offset));
+        }
+    }
+    TEST_CHECK(t, max_dx < 0.01f);  // rode along without sliding off
+    TEST_CHECK(t, s.pos.x > 2.0f);   // the platform moved it a long way
+    // Jump at peak platform speed (it is moving +x at 2*pi*4/8 = 3.14 m/s around t = 8 s).
+    for (u32 i = 0; i < 6000 && !(absf(k->lin_vel.x) > 3.1f && k->lin_vel.x > 0); ++i) sim_step(&s, &c, &m, &world, TICK, nullptr);
+    c.pressed = BTN_JUMP;
+    sim_step(&s, &c, &m, &world, TICK, nullptr);
+    TEST_CHECK(t, !(s.flags & PF_GROUNDED) && s.vel.x > 3.0f);
+}
 static const TestCase g_game_tests[] = {
+    {"kin.platforms", test_platforms},
     {"grav.fields", test_gravity_fields},
     {"grav.planet_walk", test_planet_walk},
     {"grav.planet_transfer", test_planet_transfer},

@@ -24,6 +24,7 @@ static inline bool aabb_overlap(vec3 alo, vec3 ahi, vec3 blo, vec3 bhi) {
 void coll_clear(CollWorld* w) {
     w->count = 0;
     w->dropped = 0;
+    w->current_body = -1;
 }
 
 bool coll_add_tri(CollWorld* w, vec3 a, vec3 b, vec3 c) {
@@ -41,17 +42,18 @@ bool coll_add_tri(CollWorld* w, vec3 a, vec3 b, vec3 c) {
     t->n = n * (1.0f / sqrtf32(len_sq));
     t->lo = vmin(a, vmin(b, c));
     t->hi = vmax(a, vmax(b, c));
+    t->body = w->current_body;
     return true;
 }
 
-void coll_add_box(CollWorld* w, vec3 center, vec3 h, quat q) {
+// The 12 triangles of an oriented box, as corner triples (counter-clockwise from outside).
+static void box_triangles(vec3 center, vec3 h, quat q, vec3 out[12][3]) {
     vec3 ax = quat_rotate(q, V3(h.x, 0, 0));
     vec3 ay = quat_rotate(q, V3(0, h.y, 0));
     vec3 az = quat_rotate(q, V3(0, 0, h.z));
     vec3 p[8];
     for (u32 i = 0; i < 8; ++i)
         p[i] = center + ax * ((i & 1) ? 1.0f : -1.0f) + ay * ((i & 2) ? 1.0f : -1.0f) + az * ((i & 4) ? 1.0f : -1.0f);
-    // Faces as corner quads (counter-clockwise seen from outside).
     static const u8 faces[6][4] = {
         {1, 3, 7, 5},  // +x
         {0, 4, 6, 2},  // -x
@@ -62,11 +64,35 @@ void coll_add_box(CollWorld* w, vec3 center, vec3 h, quat q) {
     };
     for (u32 f = 0; f < 6; ++f) {
         const u8* k = faces[f];
-        coll_add_tri(w, p[k[0]], p[k[1]], p[k[2]]);
-        coll_add_tri(w, p[k[0]], p[k[2]], p[k[3]]);
+        out[f * 2][0] = p[k[0]];
+        out[f * 2][1] = p[k[1]];
+        out[f * 2][2] = p[k[2]];
+        out[f * 2 + 1][0] = p[k[0]];
+        out[f * 2 + 1][1] = p[k[2]];
+        out[f * 2 + 1][2] = p[k[3]];
     }
 }
 
+void coll_add_box(CollWorld* w, vec3 center, vec3 h, quat q) {
+    vec3 t[12][3];
+    box_triangles(center, h, q, t);
+    for (u32 i = 0; i < 12; ++i) coll_add_tri(w, t[i][0], t[i][1], t[i][2]);
+}
+
+void coll_write_box(CollWorld* w, u32 first, vec3 center, vec3 h, quat q) {
+    if (first + 12 > w->count) return;
+    vec3 t[12][3];
+    box_triangles(center, h, q, t);
+    for (u32 i = 0; i < 12; ++i) {
+        CollTri* tri = &w->tris[first + i];
+        tri->a = t[i][0];
+        tri->b = t[i][1];
+        tri->c = t[i][2];
+        tri->n = normalize_or(cross(tri->b - tri->a, tri->c - tri->a), tri->n);
+        tri->lo = vmin(tri->a, vmin(tri->b, tri->c));
+        tri->hi = vmax(tri->a, vmax(tri->b, tri->c));
+    }
+}
 u32 coll_gather(const CollWorld* w, vec3 lo, vec3 hi, u32* out, u32 cap) {
     u32 n = 0;
     for (u32 i = 0; i < w->count && n < cap; ++i)

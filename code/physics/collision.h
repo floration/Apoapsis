@@ -18,11 +18,13 @@ struct CollTri {
     vec3 a, b, c;
     vec3 n;       // unit normal, (b-a) x (c-a)
     vec3 lo, hi;  // bounds
+    i32 body;     // kinematic body index, -1 for static geometry
 };
 
 struct CollWorld {
     u32 count;
     u32 dropped;  // triangles that did not fit
+    i32 current_body;  // tag for triangles added next (-1 = static); set by coll_clear
     CollTri tris[COLL_MAX_TRIS];
 };
 
@@ -43,6 +45,8 @@ struct SweepHit {
 void coll_clear(CollWorld* w);
 bool coll_add_tri(CollWorld* w, vec3 a, vec3 b, vec3 c);
 void coll_add_box(CollWorld* w, vec3 center, vec3 half_extents, quat rotation);
+// Rewrites the 12 triangles of a box added earlier at tris[first] (moving platforms).
+void coll_write_box(CollWorld* w, u32 first, vec3 center, vec3 half_extents, quat rotation);
 
 // Indices of all triangles whose bounds overlap [lo, hi]. Returns the count (capped at cap).
 u32 coll_gather(const CollWorld* w, vec3 lo, vec3 hi, u32* out, u32 cap);
