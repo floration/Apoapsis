@@ -276,6 +276,14 @@ pad("PadGourdHome", GOURD_B, GR, -4, -35, MEADOW, speed=30.0, lift=0.6)
 for i, (c, lat, lon) in enumerate([(GOURD_A, 20, 180), (GOURD_A, -50, 120), (GOURD_B, 40, -60)]):
     tree(f"GourdTree{i}", c, GR, lat, lon, height=3.0)
 
+# --- Enemies (M5): a few walkers patrol the planetoids, a flyer guards the Gourd's waist -----------
+# Placed away from spawns, checkpoints and pads so a first visit is not an ambush.
+ent("WalkerMeadow", "walker", surface(MEADOW, MR, -30, 300, 0.6)[0])
+ent("WalkerPond", "walker", surface(POND, PR, 10, 30, 0.6)[0])
+ent("WalkerOrchard", "walker", Vector(ORCHARD) + Vector((-3.0, -3.5, OH + 0.6)))
+ent("WalkerVine", "walker", (VINE[0] - VR, VINE[1], VINE[2] + VT + 0.6))
+ent("FlyerGourd", "flyer", waist + Vector((0, 0, wr + 4.0)))
+
 # Launch tuning from the game's own movement code (build/release/level_sim.exe <pak> tune <pad> <field>):
 # each pad gets the robust launch (+/-2 m/s still lands) whose flight is closest to 2.2 s. Directions
 # are in game coordinates (Y up). Re-run the tuner after moving a pad or a planet.

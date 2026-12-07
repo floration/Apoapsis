@@ -91,4 +91,10 @@ L.ent("CheckpointBranch", "checkpoint", BRANCH - BAXIS * 6 + up_side * (BR + 1.0
 home = BRANCH - BAXIS * 10 - up_side * BR
 L.pad("PadBranchHome", home, -up_side, [TRUNK_FIELD])
 
+# --- Enemies ---------------------------------------------------------------------------------------
+L.ent("WalkerTrunkB", "walker", (14, 0, TR + 0.6))
+L.ent("WalkerTrunkUnder", "walker", (-14, 0, -TR - 0.6))
+L.ent("FlyerPod", "flyer", Vector(POD) + Vector((0, 0, 2.0)))  # inside the pod, over the Core
+L.ent("WalkerBranch", "walker", BRANCH + BAXIS * 4 + up_side * (BR + 0.6))
+
 L.export()

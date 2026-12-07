@@ -214,6 +214,28 @@ class Level:
             o.rotation_euler = (0, 0, math.radians(yaw_deg))
         return o
 
+    def dome(self, name, base, normal, radius, mat, door_dir=(1, 0, 0), thickness=0.4):
+        """A hollow half-sphere standing on a surface at `base` (facing `normal`), with a doorway on
+        the `door_dir` side (in the dome's local frame before orienting: x is the door side)."""
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=40, ring_count=20, radius=radius, location=(0, 0, 0))
+        o = bpy.context.object
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="DESELECT")
+        bpy.ops.object.mode_set(mode="OBJECT")
+        d = Vector(door_dir).normalized()
+        for f in o.data.polygons:
+            c = f.center / radius
+            door = c.dot(d) > 0.55 and c.z < 0.55
+            f.select = c.z < -0.02 or door
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.delete(type="FACE")
+        bpy.ops.object.mode_set(mode="OBJECT")
+        mod = o.modifiers.new("Solidify", "SOLIDIFY")
+        mod.thickness = thickness
+        o.location = Vector(base)
+        self.orient(o, normal)
+        return self.finish(o, name, mat, smooth=True)
+
     # --- dressing ------------------------------------------------------------------------------
     def tree(self, name, base, n, height=4.0, bark=None, leaves=None):
         bark = bark or self.mat("Bark", (0.45, 0.32, 0.22), 0.3)

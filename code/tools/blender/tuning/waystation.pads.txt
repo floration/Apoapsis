@@ -1,0 +1,2 @@
+# <pad> <pad x y z> <target centre x y z>... in game coordinates (written by apo_level.py)
+PadDeckRing 0.000 14.250 -4.500 0.000 0.000 -23.000
