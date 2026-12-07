@@ -15,17 +15,26 @@
 
 static const wchar_t* g_shader_files[SHADER_COUNT] = {
     L"mesh.vert.spv", L"mesh.frag.spv", L"line.vert.spv", L"line.frag.spv", L"text.vert.spv", L"text.frag.spv",
-    L"sky.vert.spv",  L"sky.frag.spv",  L"atmo.frag.spv",
+    L"sky.vert.spv",  L"sky.frag.spv",  L"atmo.frag.spv", L"shadow.vert.spv",
 };
+
+// Sun shadow map: one orthographic map centred on the camera (levels are small; cascades later
+// if bigger levels need them).
+#define SHADOW_SIZE 2048
+#define SHADOW_HALF_EXTENT 70.0f   // metres covered each side of the camera
+#define SHADOW_DEPTH_RANGE 400.0f
+#define SHADOW_TEXTURE_SLOT 1
 
 struct FrameUniforms {
     mat4 view_proj;
     mat4 inv_view_proj;
+    mat4 light_view_proj;
     vec4 camera_pos;
     vec4 sun_dir;
     vec4 sun_color;
     vec4 ambient;
     vec4 sky_up;
+    vec4 shadow;
 };
 
 struct MeshPush {
@@ -500,6 +509,109 @@ static VkPipeline create_pipeline(Renderer* r, const PipelineDesc& d) {
     return pipeline;
 }
 
+// Orthographic sun view centred on `center`, snapped to whole shadow texels so the shadows do
+// not shimmer as the camera moves.
+static mat4 shadow_matrix(vec3 center, vec3 sun_dir) {
+    quat rot = quat_from_to(V3(0, 0, -1), -sun_dir);
+    f32 texel = 2.0f * SHADOW_HALF_EXTENT / SHADOW_SIZE;
+    vec3 local = quat_rotate(quat_conjugate(rot), center);
+    local.x = std::floor(local.x / texel) * texel;
+    local.y = std::floor(local.y / texel) * texel;
+    vec3 snapped = quat_rotate(rot, local);
+    mat4 view = mat4_view(snapped + sun_dir * (SHADOW_DEPTH_RANGE * 0.5f), rot);
+    mat4 proj = {};
+    proj.m[0] = 1.0f / SHADOW_HALF_EXTENT;
+    proj.m[5] = -1.0f / SHADOW_HALF_EXTENT;  // Vulkan clip y points down
+    proj.m[10] = -1.0f / SHADOW_DEPTH_RANGE;  // view z 0..-range -> depth 0..1
+    proj.m[15] = 1.0f;
+    return proj * view;
+}
+
+static VkPipeline create_shadow_pipeline(Renderer* r, const VkVertexInputBindingDescription* binding,
+                                         const VkVertexInputAttributeDescription* attrs, u32 attr_count) {
+    VkShaderModule vs = load_shader(r, L"shadow.vert.spv");
+    if (!vs) return VK_NULL_HANDLE;
+    VkPipelineShaderStageCreateInfo stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    stage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stage.module = vs;
+    stage.pName = "main";
+    VkPipelineVertexInputStateCreateInfo vertex = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vertex.vertexBindingDescriptionCount = 1;
+    vertex.pVertexBindingDescriptions = binding;
+    vertex.vertexAttributeDescriptionCount = attr_count;
+    vertex.pVertexAttributeDescriptions = attrs;
+    VkPipelineInputAssemblyStateCreateInfo assembly = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewport = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewport.viewportCount = 1;
+    viewport.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo raster = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = VK_CULL_MODE_NONE;
+    raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    raster.lineWidth = 1.0f;
+    raster.depthClampEnable = VK_FALSE;
+    raster.depthBiasEnable = VK_TRUE;
+    raster.depthBiasConstantFactor = 1.25f;
+    raster.depthBiasSlopeFactor = 1.75f;
+    VkPipelineMultisampleStateCreateInfo msaa = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    msaa.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo depth = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    depth.depthTestEnable = VK_TRUE;
+    depth.depthWriteEnable = VK_TRUE;
+    depth.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;  // ordinary depth here: near 0, far 1
+    VkPipelineColorBlendStateCreateInfo blend = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamic = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamic.dynamicStateCount = ARRAY_COUNT(dynamic_states);
+    dynamic.pDynamicStates = dynamic_states;
+    VkPipelineRenderingCreateInfo rendering = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    rendering.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+    VkGraphicsPipelineCreateInfo info = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    info.pNext = &rendering;
+    info.stageCount = 1;
+    info.pStages = &stage;
+    info.pVertexInputState = &vertex;
+    info.pInputAssemblyState = &assembly;
+    info.pViewportState = &viewport;
+    info.pRasterizationState = &raster;
+    info.pMultisampleState = &msaa;
+    info.pDepthStencilState = &depth;
+    info.pColorBlendState = &blend;
+    info.pDynamicState = &dynamic;
+    info.layout = r->pipeline_layout;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(r->device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline) != VK_SUCCESS)
+        pipeline = VK_NULL_HANDLE;
+    vkDestroyShaderModule(r->device, vs, nullptr);
+    return pipeline;
+}
+
+static bool create_shadow_map(Renderer* r) {
+    if (!gpu_create_image(&r->mem, SHADOW_SIZE, SHADOW_SIZE, VK_FORMAT_D32_SFLOAT,
+                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_SAMPLE_COUNT_1_BIT,
+                          VK_IMAGE_ASPECT_DEPTH_BIT, &r->shadow_map))
+        return false;
+    VkSamplerCreateInfo s = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    s.magFilter = s.minFilter = VK_FILTER_NEAREST;
+    s.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    s.addressModeU = s.addressModeV = s.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    s.maxLod = 0.0f;
+    VK_CHECK(vkCreateSampler(r->device, &s, nullptr, &r->shadow_sampler));
+    for (u32 i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+        VkDescriptorImageInfo image = {r->shadow_sampler, r->shadow_map.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = r->frames[i].set;
+        write.dstBinding = 1;
+        write.dstArrayElement = SHADOW_TEXTURE_SLOT;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &image;
+        vkUpdateDescriptorSets(r->device, 1, &write, 0, nullptr);
+    }
+    return true;
+}
+
 static bool build_pipelines(Renderer* r) {
     VkVertexInputBindingDescription mesh_binding = {0, sizeof(MeshVertex), VK_VERTEX_INPUT_RATE_VERTEX};
     VkVertexInputAttributeDescription mesh_attrs[] = {
@@ -534,6 +646,8 @@ static bool build_pipelines(Renderer* r) {
     VkPipeline p_text = create_pipeline(r, text);
     VkPipeline p_sky = create_pipeline(r, sky);
     VkPipeline p_atmo = create_pipeline(r, atmo);
+    VkPipeline p_shadow = create_shadow_pipeline(r, &mesh_binding, mesh_attrs, 2);
+    if (!p_shadow) LOGW("shadow pipeline failed; shadows off");
     if (!p_mesh || !p_line || !p_text || !p_sky || !p_atmo) {
         if (p_sky) vkDestroyPipeline(r->device, p_sky, nullptr);
         if (p_atmo) vkDestroyPipeline(r->device, p_atmo, nullptr);
@@ -552,6 +666,8 @@ static bool build_pipelines(Renderer* r) {
     if (r->atmo_pipeline) vkDestroyPipeline(r->device, r->atmo_pipeline, nullptr);
     r->sky_pipeline = p_sky;
     r->atmo_pipeline = p_atmo;
+    if (r->shadow_pipeline) vkDestroyPipeline(r->device, r->shadow_pipeline, nullptr);
+    r->shadow_pipeline = p_shadow;
     return true;
 }
 
@@ -811,7 +927,9 @@ bool renderer_init(Renderer* r, Arena* permanent, HINSTANCE instance, HWND hwnd,
     RECT rc;
     GetClientRect(hwnd, &rc);
     create_swapchain(r, (u32)(rc.right - rc.left), (u32)(rc.bottom - rc.top));
-    if (!create_descriptors(r) || !create_frames(r) || !create_cube(r) || !create_sphere(r) || !create_torus(r)) return false;
+    if (!create_descriptors(r) || !create_frames(r) || !create_cube(r) || !create_sphere(r) || !create_torus(r) ||
+        !create_shadow_map(r))
+        return false;
     if (!build_pipelines(r)) return false;
     read_shader_times(r, r->shader_times);
     return true;
@@ -844,6 +962,9 @@ void renderer_shutdown(Renderer* r) {
     if (r->sky_pipeline) vkDestroyPipeline(r->device, r->sky_pipeline, nullptr);
     if (r->atmo_pipeline) vkDestroyPipeline(r->device, r->atmo_pipeline, nullptr);
     if (r->sampler) vkDestroySampler(r->device, r->sampler, nullptr);
+    if (r->shadow_sampler) vkDestroySampler(r->device, r->shadow_sampler, nullptr);
+    if (r->shadow_pipeline) vkDestroyPipeline(r->device, r->shadow_pipeline, nullptr);
+    gpu_destroy_image(&r->mem, &r->shadow_map);
     if (r->descriptor_pool) vkDestroyDescriptorPool(r->device, r->descriptor_pool, nullptr);
     if (r->pipeline_layout) vkDestroyPipelineLayout(r->device, r->pipeline_layout, nullptr);
     if (r->set_layout) vkDestroyDescriptorSetLayout(r->device, r->set_layout, nullptr);
@@ -948,6 +1069,8 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
     FrameUniforms u;
     u.view_proj = proj * mat4_view(frame->camera_pos, frame->camera_rot);
     mat4_inverse(u.view_proj, &u.inv_view_proj);
+    u.light_view_proj = shadow_matrix(frame->camera_pos, normalize_or(frame->sun_dir, V3(0, 1, 0)));
+    u.shadow = V4(1.0f / SHADOW_SIZE, 0.0015f, r->shadow_pipeline ? 1.0f : 0.0f, 0.06f);
     u.sky_up = V4(quat_rotate(frame->camera_basis, V3(0, 1, 0)), 0);
     u.camera_pos = V4(frame->camera_pos, 1);
     u.sun_dir = V4(normalize_or(frame->sun_dir, V3(0, 1, 0)), 0);
@@ -959,6 +1082,48 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
     if (line_count) memcpy(f->line_vertices.alloc.mapped, dd->lines, line_count * sizeof(LineVertex));
     if (text_count) memcpy(f->text_vertices.alloc.mapped, dd->text, text_count * sizeof(TextVertex));
 
+    // Sun shadow map: depth-only pass from the sun, then readable by the mesh shader.
+    if (r->shadow_pipeline) {
+        image_barrier(cmd, r->shadow_map.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        VkRenderingAttachmentInfo sd = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        sd.imageView = r->shadow_map.view;
+        sd.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        sd.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        sd.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        sd.clearValue.depthStencil = {1.0f, 0};
+        VkRenderingInfo srend = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+        srend.renderArea = {{0, 0}, {SHADOW_SIZE, SHADOW_SIZE}};
+        srend.layerCount = 1;
+        srend.pDepthAttachment = &sd;
+        vkCmdBeginRendering(cmd, &srend);
+        VkViewport sv = {0, 0, (f32)SHADOW_SIZE, (f32)SHADOW_SIZE, 0, 1};
+        VkRect2D ss = {{0, 0}, {SHADOW_SIZE, SHADOW_SIZE}};
+        vkCmdSetViewport(cmd, 0, 1, &sv);
+        vkCmdSetScissor(cmd, 0, 1, &ss);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->pipeline_layout, 0, 1, &f->set, 0, nullptr);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->shadow_pipeline);
+        for (u32 i = 0; i < frame->mesh_count && i < RENDER_MAX_MESHES; ++i) {
+            const DrawMesh* d = &frame->meshes[i];
+            if (d->mesh >= MESH_COUNT || d->mesh == MESH_ATMOSPHERE) continue;
+            const MeshGpu* m = &r->meshes[d->mesh];
+            VkDeviceSize zero = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &m->vertices.buffer, &zero);
+            vkCmdBindIndexBuffer(cmd, m->indices.buffer, 0, VK_INDEX_TYPE_UINT16);
+            MeshPush push = {d->model, d->color};
+            vkCmdPushConstants(cmd, r->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                               sizeof(push), &push);
+            vkCmdDrawIndexed(cmd, m->index_count, 1, 0, 0, 0);
+        }
+        vkCmdEndRendering(cmd);
+        image_barrier(cmd, r->shadow_map.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    }
     VkImage swap_image = r->images[image_index];
     bool msaa = r->samples != VK_SAMPLE_COUNT_1_BIT;
     image_barrier(cmd, swap_image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
