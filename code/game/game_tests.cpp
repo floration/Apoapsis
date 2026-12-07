@@ -831,7 +831,36 @@ static void test_platforms(TestContext* t) {
     sim_step(&s, &c, &m, &world, TICK, nullptr);
     TEST_CHECK(t, !(s.flags & PF_GROUNDED) && s.vel.x > 3.0f);
 }
+// The gravity rail: drop onto the pipe and run along it.
+static void test_gravity_rail(TestContext* t) {
+    MoveTuning m = test_tuning();
+    planet_map_build(&g_tmap, &g_tw);
+    const GravityField* rail = nullptr;
+    for (u32 i = 0; i < g_tmap.gravity.count; ++i)
+        if (g_tmap.gravity.fields[i].shape == GRAV_SPLINE) rail = &g_tmap.gravity.fields[i];
+    TEST_CHECK(t, rail != nullptr);
+    if (!rail) return;
+    vec3 mid = gravity_spline_point(&g_tmap.gravity, rail, 0.5f);
+    vec3 tan = normalize_or_zero(gravity_spline_point(&g_tmap.gravity, rail, 0.55f) - gravity_spline_point(&g_tmap.gravity, rail, 0.45f));
+    SimWorld world = {&g_tw, &g_tmap.gravity, g_tmap.spawn_pos, g_tmap.spawn_yaw, &g_tmap.kin};
+    PlayerState s = {};
+    player_spawn(&s, mid + V3(0, 2.5f, 0), std::atan2(-tan.x, -tan.z), &m);
+    PlayerCmd c = cmd_none(s.yaw);
+    for (u32 i = 0; i < 1000; ++i) sim_step(&s, &c, &m, &world, TICK, nullptr);
+    TEST_CHECK(t, (s.flags & PF_GROUNDED) != 0);
+    vec3 p0 = s.pos;
+    c.move_fwd = 1;
+    u32 grounded = 0;
+    for (u32 i = 0; i < 1000; ++i) {
+        sim_step(&s, &c, &m, &world, TICK, nullptr);
+        if (s.flags & PF_GROUNDED) grounded += 1;
+    }
+    TEST_CHECK(t, grounded > 950);
+    TEST_CHECK(t, length(s.pos - p0) > 4.0f);
+    TEST_CHECK(t, s.respawns == 0);
+}
 static const TestCase g_game_tests[] = {
+    {"grav.rail", test_gravity_rail},
     {"kin.platforms", test_platforms},
     {"grav.fields", test_gravity_fields},
     {"grav.planet_walk", test_planet_walk},
