@@ -1,0 +1,718 @@
+// Headless tests for collision (T-010), movement (T-011) and replays (T-012). Part of the exe's
+// test suite (apoapsis.exe --test after every build, and on every launch while playing).
+//
+// The values below are fixed test fixtures (the spec's first-pass numbers), not gameplay tuning:
+// they keep the tests meaningful when tuning/movement.cfg changes.
+
+#include "game/player_move.cpp"
+#include "game/replay.cpp"
+#include "game/test_map.cpp"
+#include "physics/collision.cpp"
+
+#include <cstring>
+
+#include "core/core_test.h"
+
+static const f32 TICK = 0.001f;
+
+static MoveTuning test_tuning() {
+    MoveTuning m = {};
+    m.tick_rate_hz = 1000;
+    m.run_wish_speed = 8;
+    m.crouch_wish_speed = 3;
+    m.ground_accel = 10;
+    m.ground_friction = 6;
+    m.stop_speed = 2;
+    m.air_accel = 12;
+    m.air_wish_speed_cap = 0.6f;
+    m.default_gravity = 25;
+    m.jump_velocity = 8.5f;
+    m.jump_buffer_s = 0.1f;
+    m.coyote_time_s = 0.08f;
+    m.walkable_slope_deg = 50;
+    m.step_height = 0.4f;
+    m.slide_entry_speed = 9;
+    m.slide_friction = 0.8f;
+    m.capsule_height = 1.8f;
+    m.capsule_radius = 0.35f;
+    m.capsule_crouch_height = 1.0f;
+    m.body_up_slew_rad_per_s = 8;
+    m.slide_exit_speed = 4;
+    m.slide_accel = 6;
+    m.eye_below_top = 0.12f;
+    m.crouch_view_speed = 6;
+    m.ground_snap_distance = 0.4f;
+    m.overbounce = 1.001f;
+    m.collision_skin = 0.001f;
+    m.auto_hop = 0;
+    m.wheel_jump = 1;
+    m.void_height = -50;
+    return m;
+}
+
+// Large; tests run one at a time.
+static CollWorld g_tw;
+static TestMap g_tmap;
+static Replay g_trec, g_tplay;
+static u8 g_tbuf[1u << 20];
+
+static void world_floor(CollWorld* w) {
+    coll_clear(w);
+    coll_add_box(w, V3(0, -0.5f, 0), V3(200, 0.5f, 200), quat_identity());
+}
+
+// Yaw that makes "forward" point along +X.
+static const f32 YAW_PLUS_X = -PI32 * 0.5f;
+
+static PlayerCmd cmd_none(f32 yaw = 0) {
+    PlayerCmd c = {};
+    c.yaw = yaw;
+    return c;
+}
+
+static void tick_n(PlayerState* s, PlayerCmd cmd, u32 n, const MoveTuning* m, const CollWorld* w) {
+    for (u32 i = 0; i < n; ++i) {
+        player_tick(s, &cmd, m, w, TICK, nullptr);
+        cmd.pressed = 0;
+    }
+}
+
+static PlayerState spawn_settled(vec3 pos, f32 yaw, const MoveTuning* m, const CollWorld* w) {
+    PlayerState s = {};
+    player_spawn(&s, pos, yaw, m);
+    tick_n(&s, cmd_none(yaw), 200, m, w);
+    return s;
+}
+
+static bool penetrating(const PlayerState* s, const MoveTuning* m, const CollWorld* w) {
+    static u32 cand[COLL_MAX_CANDIDATES];
+    Capsule c = player_capsule(s, m->capsule_radius);
+    vec3 r = V3(1, 1, 1) * (c.r + 0.1f);
+    u32 n = coll_gather(w, V3(minf(c.p0.x, c.p1.x), minf(c.p0.y, c.p1.y), minf(c.p0.z, c.p1.z)) - r,
+                        V3(maxf(c.p0.x, c.p1.x), maxf(c.p0.y, c.p1.y), maxf(c.p0.z, c.p1.z)) + r, cand,
+                        COLL_MAX_CANDIDATES);
+    vec3 push;
+    f32 depth;
+    return coll_capsule_overlap(w, cand, n, c, 2.0f * m->collision_skin + 1e-4f, &push, &depth);
+}
+
+static u32 all_tris(const CollWorld* w, u32* out) {
+    for (u32 i = 0; i < w->count; ++i) out[i] = i;
+    return w->count;
+}
+
+// --- collision ---------------------------------------------------------------------------------
+
+static void test_closest_point_triangle(TestContext* t) {
+    TestRng rng = {7};
+    for (u32 iter = 0; iter < 200; ++iter) {
+        vec3 a = rng_unit(&rng) * 2.0f, b = rng_unit(&rng) * 2.0f, c = rng_unit(&rng) * 2.0f;
+        vec3 p = rng_unit(&rng) * 3.0f;
+        vec3 q = closest_point_on_triangle(p, a, b, c);
+        f32 d = length(p - q);
+        f32 best = 1e30f;
+        for (u32 i = 0; i <= 40; ++i)
+            for (u32 j = 0; i + j <= 40; ++j) {
+                f32 u = (f32)i / 40.0f, v = (f32)j / 40.0f;
+                best = minf(best, length(p - (a + (b - a) * u + (c - a) * v)));
+            }
+        TEST_CHECK(t, d <= best + 1e-4f);
+    }
+}
+
+static void test_segment_triangle(TestContext* t) {
+    TestRng rng = {11};
+    CollWorld* w = &g_tw;
+    for (u32 iter = 0; iter < 200; ++iter) {
+        coll_clear(w);
+        if (!coll_add_tri(w, rng_unit(&rng) * 2.0f, rng_unit(&rng) * 2.0f, rng_unit(&rng) * 2.0f)) continue;
+        vec3 p = rng_unit(&rng) * 2.5f, q = rng_unit(&rng) * 2.5f;
+        vec3 cs, ct;
+        f32 d = sqrtf32(closest_points_segment_triangle(p, q, &w->tris[0], &cs, &ct));
+        TEST_NEAR(t, length(cs - ct), d, 1e-4);
+        f32 sampled = 1e30f;
+        for (u32 i = 0; i <= 200; ++i) {
+            vec3 x = lerp(p, q, (f32)i / 200.0f);
+            sampled = minf(sampled, length(x - closest_point_on_triangle(x, w->tris[0].a, w->tris[0].b, w->tris[0].c)));
+        }
+        TEST_CHECK(t, d <= sampled + 1e-4f);
+        TEST_CHECK(t, d >= sampled - length(q - p) / 200.0f - 1e-4f);
+    }
+}
+
+static void test_sweep_basic(TestContext* t) {
+    CollWorld* w = &g_tw;
+    world_floor(w);
+    coll_add_box(w, V3(3, 1, 0), V3(0.5f, 1, 2), quat_identity());  // wall face at x = 2.5
+    static u32 cand[64];
+    u32 n = all_tris(w, cand);
+    f32 r = 0.35f;
+    // Straight down onto the floor: the bottom sphere touches after 0.5 of the motion.
+    Capsule c = {V3(0, 1 + r, 0), V3(0, 2, 0), r};
+    SweepHit h = coll_sweep_capsule(w, cand, n, c, V3(0, -2, 0));
+    TEST_CHECK(t, h.hit && !h.start_solid);
+    TEST_NEAR(t, h.t, 0.5, 1e-4);
+    TEST_NEAR(t, h.normal.y, 1.0, 1e-4);
+    // Sideways into the wall.
+    c = {V3(0, 0.5f, 0), V3(0, 1.5f, 0), r};
+    h = coll_sweep_capsule(w, cand, n, c, V3(4, 0, 0));
+    TEST_CHECK(t, h.hit);
+    TEST_NEAR(t, h.t, (2.5 - r) / 4.0, 1e-4);
+    TEST_NEAR(t, h.normal.x, -1.0, 1e-4);
+    // Parallel just above the floor: no hit.
+    c = {V3(0, r + 0.001f, -5), V3(0, 1.5f, -5), r};
+    h = coll_sweep_capsule(w, cand, n, c, V3(0, 0, -10));
+    TEST_CHECK(t, !h.hit);
+    // Toward a vertical edge of the wall box diagonally: the normal points away from the edge.
+    c = {V3(1.5f, 0.6f, 3.5f), V3(1.5f, 1.2f, 3.5f), r};
+    h = coll_sweep_capsule(w, cand, n, c, V3(2, 0, -3));  // aimed straight at the edge (2.5, z = 2)
+    TEST_CHECK(t, h.hit);
+    vec3 at = c.p0 + V3(2, 0, -3) * h.t;
+    TEST_NEAR(t, length(V3(at.x - 2.5f, 0, at.z - 2.0f)), r, 1e-3);
+    TEST_CHECK(t, h.normal.x < -0.5f && h.normal.z > 0.5f);
+    // Starting inside and moving further in: blocked at t = 0. Moving out: free.
+    c = {V3(0, r - 0.05f, 0), V3(0, 1.5f, 0), r};
+    h = coll_sweep_capsule(w, cand, n, c, V3(0, -1, 0));
+    TEST_CHECK(t, h.hit && h.start_solid && h.t == 0.0f);
+    h = coll_sweep_capsule(w, cand, n, c, V3(0, 1, 0));
+    TEST_CHECK(t, !h.hit);
+}
+
+// Property test: the sweep's time of impact against a single random triangle matches dense
+// sampling of the true distance along the motion.
+static void test_sweep_vs_sampling(TestContext* t) {
+    TestRng rng = {1234};
+    CollWorld* w = &g_tw;
+    u32 cand[1] = {0};
+    u32 checked = 0;
+    const u32 STEPS = 400;
+    for (u32 iter = 0; iter < 400; ++iter) {
+        coll_clear(w);
+        if (!coll_add_tri(w, rng_unit(&rng) * 2.0f, rng_unit(&rng) * 2.0f, rng_unit(&rng) * 2.0f)) continue;
+        const CollTri* tri = &w->tris[0];
+        f32 r = rng_f32(&rng, 0.1f, 0.6f);
+        vec3 p0 = rng_unit(&rng) * 3.0f;
+        vec3 axis = rng_unit(&rng) * rng_f32(&rng, 0.0f, 1.5f);
+        vec3 d = -p0 * rng_f32(&rng, 0.5f, 2.0f) + rng_unit(&rng) * 1.5f;
+        Capsule c = {p0, p0 + axis, r};
+        vec3 cs, ct;
+        auto dist_at = [&](f32 tt) {
+            return sqrtf32(closest_points_segment_triangle(c.p0 + d * tt, c.p1 + d * tt, tri, &cs, &ct));
+        };
+        if (dist_at(0) < r + 0.01f) continue;
+        checked += 1;
+        SweepHit h = coll_sweep_capsule(w, cand, 1, c, d);
+        f32 first_inside = 2.0f;
+        for (u32 i = 0; i <= STEPS; ++i) {
+            f32 tt = (f32)i / (f32)STEPS;
+            if (dist_at(tt) < r - 1e-4f) {
+                first_inside = tt;
+                break;
+            }
+        }
+        if (h.hit) {
+            TEST_NEAR(t, dist_at(h.t), r, 2e-3);
+            TEST_CHECK(t, first_inside >= h.t - 1e-4f);
+            if (first_inside <= 1.0f) TEST_CHECK(t, first_inside <= h.t + 1.0f / (f32)STEPS + 1e-4f);
+        } else {
+            TEST_CHECK(t, first_inside > 1.0f);
+        }
+    }
+    TEST_CHECK(t, checked > 200);
+}
+
+// --- movement ----------------------------------------------------------------------------------
+
+static void test_run_and_stop(TestContext* t) {
+    MoveTuning m = test_tuning();
+    world_floor(&g_tw);
+    PlayerState s = spawn_settled(V3(0, 0.02f, 0), YAW_PLUS_X, &m, &g_tw);
+    TEST_CHECK(t, (s.flags & PF_GROUNDED) != 0);
+    TEST_NEAR(t, s.pos.y, m.collision_skin, 1e-4);
+    PlayerCmd run = cmd_none(YAW_PLUS_X);
+    run.move_fwd = 1;
+    f32 top = 0;
+    for (u32 i = 0; i < 1000; ++i) {
+        player_tick(&s, &run, &m, &g_tw, TICK, nullptr);
+        top = maxf(top, player_tangent_speed(&s));
+        if (!(s.flags & PF_GROUNDED)) break;
+    }
+    TEST_CHECK(t, (s.flags & PF_GROUNDED) != 0);
+    TEST_NEAR(t, player_tangent_speed(&s), 8.0, 0.01);
+    TEST_CHECK(t, top <= 8.0f + 1e-3f);
+    TEST_CHECK(t, s.vel.x > 7.9f);
+    f32 x0 = s.pos.x;
+    tick_n(&s, cmd_none(YAW_PLUS_X), 1500, &m, &g_tw);
+    TEST_CHECK(t, player_tangent_speed(&s) < 1e-4f);
+    TEST_CHECK(t, s.pos.x - x0 > 0.5f && s.pos.x - x0 < 3.0f);
+    TEST_NEAR(t, s.pos.y, m.collision_skin, 1e-4);
+}
+
+static void test_jump_height(TestContext* t) {
+    MoveTuning m = test_tuning();
+    world_floor(&g_tw);
+    PlayerState s = spawn_settled(V3(0, 0.02f, 0), 0, &m, &g_tw);
+    PlayerCmd c = cmd_none();
+    c.pressed = BTN_JUMP;
+    f32 y0 = s.pos.y, apex = 0;
+    u32 air_ticks = 0;
+    bool left = false;
+    for (u32 i = 0; i < 2000; ++i) {
+        player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+        c.pressed = 0;
+        apex = maxf(apex, s.pos.y - y0);
+        if (!(s.flags & PF_GROUNDED)) {
+            left = true;
+            air_ticks += 1;
+        } else if (left) {
+            break;
+        }
+    }
+    f32 expect = m.jump_velocity * m.jump_velocity / (2.0f * m.default_gravity);
+    TEST_CHECK(t, left);
+    TEST_NEAR(t, apex, expect, 0.01);
+    TEST_NEAR(t, air_ticks * TICK, 2.0f * m.jump_velocity / m.default_gravity, 0.01);
+    TEST_CHECK(t, s.jumps == 1 && (s.flags & PF_GROUNDED));
+}
+
+// Optimal air-strafing gains speed; holding forward in the air does not.
+static void test_air_strafe(TestContext* t) {
+    MoveTuning m = test_tuning();
+    world_floor(&g_tw);
+    PlayerState s = {};
+    player_spawn(&s, V3(0, 50, 0), 0, &m);
+    s.vel = V3(0, 0, -8);
+    PlayerCmd c = cmd_none();
+    c.move_side = 1;
+    for (u32 i = 0; i < 1000; ++i) {
+        vec3 hv = V3(s.vel.x, 0, s.vel.z);
+        f32 sp = length(hv);
+        f32 add = m.air_accel * m.run_wish_speed * TICK;
+        f32 cos_th = clampf((m.air_wish_speed_cap - add) / sp, -1.0f, 1.0f);
+        f32 th = std::acos(cos_th);
+        vec3 v = hv / sp;
+        vec3 rt = V3(-v.z, 0, v.x);  // velocity turned 90 degrees to the right
+        vec3 wd = v * std::cos(th) + rt * std::sin(th);
+        c.yaw = std::atan2(-wd.z, wd.x);  // right(yaw) = (cos yaw, 0, -sin yaw) = wd
+        player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+    }
+    TEST_CHECK(t, !(s.flags & PF_GROUNDED));
+    TEST_CHECK(t, player_tangent_speed(&s) > 9.0f);
+
+    player_spawn(&s, V3(0, 50, 0), 0, &m);
+    s.vel = V3(0, 0, -8);
+    c = cmd_none(0);
+    c.move_fwd = 1;
+    tick_n(&s, c, 1000, &m, &g_tw);
+    TEST_NEAR(t, player_tangent_speed(&s), 8.0, 1e-3);
+}
+
+// Bunny hop: a jump buffered before landing keeps all horizontal speed; jumping late loses some.
+static f32 hop_series(const MoveTuning* m, i32 press_offset_ticks, u32 hops) {
+    PlayerState s = spawn_settled(V3(0, 0.02f, 0), 0, m, &g_tw);
+    s.vel = V3(10, 0, 0);
+    PlayerCmd c = cmd_none();
+    c.pressed = BTN_JUMP;
+    player_tick(&s, &c, m, &g_tw, TICK, nullptr);
+    u32 done = 0;
+    i32 since_land = -1;
+    for (u32 i = 0; i < 20000 && done < hops; ++i) {
+        c.pressed = 0;
+        bool falling = !(s.flags & PF_GROUNDED) && s.vel.y < 0 && s.pos.y < 0.15f;
+        if (press_offset_ticks < 0 && falling) c.pressed = BTN_JUMP;
+        if (press_offset_ticks >= 0 && since_land == press_offset_ticks) c.pressed = BTN_JUMP;
+        bool was_air = !(s.flags & PF_GROUNDED);
+        player_tick(&s, &c, m, &g_tw, TICK, nullptr);
+        if (was_air && (s.flags & PF_GROUNDED)) since_land = 0;
+        else if (since_land >= 0) since_land += 1;
+        if (c.pressed && (s.flags & PF_JUMPED)) {
+            done += 1;
+            since_land = -1;
+        }
+    }
+    return player_tangent_speed(&s);
+}
+
+static void test_bunny_hop(TestContext* t) {
+    MoveTuning m = test_tuning();
+    world_floor(&g_tw);
+    TEST_NEAR(t, hop_series(&m, -1, 5), 10.0, 1e-3);
+    TEST_CHECK(t, hop_series(&m, 50, 5) < 9.0f);
+}
+
+// Ticks until the player lands after dropping from `height`, pressing jump at tick `press_at`.
+static void drop_and_press(const MoveTuning* m, i32 press_at, u32* land_tick, u32* jumps_after) {
+    PlayerState s = {};
+    player_spawn(&s, V3(0, 2.0f, 0), 0, m);
+    PlayerCmd c = cmd_none();
+    *land_tick = 0;
+    for (u32 i = 0; i < 1000; ++i) {
+        c.pressed = (i32)i == press_at ? BTN_JUMP : 0;
+        bool was_air = !(s.flags & PF_GROUNDED);
+        player_tick(&s, &c, m, &g_tw, TICK, nullptr);
+        if (was_air && (s.flags & PF_GROUNDED) && !*land_tick) *land_tick = i;
+        if (*land_tick && i == *land_tick + 20) break;
+    }
+    *jumps_after = s.jumps;
+}
+
+static void test_jump_buffer(TestContext* t) {
+    MoveTuning m = test_tuning();
+    world_floor(&g_tw);
+    u32 land, jumps;
+    drop_and_press(&m, -1, &land, &jumps);
+    TEST_CHECK(t, land > 100 && jumps == 0);
+    drop_and_press(&m, (i32)land - 80, &land, &jumps);
+    TEST_CHECK(t, jumps == 1);
+    drop_and_press(&m, (i32)land - 150, &land, &jumps);
+    TEST_CHECK(t, jumps == 0);
+}
+
+// Walking off a 1 m ledge: a jump shortly after leaving it still counts (coyote time).
+// press_at < 0 is a dry run that reports the last tick the player stood on the ledge.
+static u32 ledge_jump(const MoveTuning* m, i32 press_at, u32* last_on_ledge) {
+    world_floor(&g_tw);
+    coll_add_box(&g_tw, V3(0, 0.5f, 0), V3(1, 0.5f, 5), quat_identity());
+    PlayerState s = spawn_settled(V3(0, 1.02f, 0), YAW_PLUS_X, m, &g_tw);
+    PlayerCmd c = cmd_none(YAW_PLUS_X);
+    c.move_fwd = 1;
+    for (u32 i = 0; i < 1000; ++i) {
+        c.pressed = (i32)i == press_at ? BTN_JUMP : 0;
+        player_tick(&s, &c, m, &g_tw, TICK, nullptr);
+        if (press_at < 0 && (s.flags & PF_GROUNDED) && s.pos.y > 0.5f) *last_on_ledge = i;
+    }
+    return s.jumps;
+}
+
+static void test_coyote_time(TestContext* t) {
+    MoveTuning m = test_tuning();
+    u32 last = 0;
+    TEST_CHECK(t, ledge_jump(&m, -1, &last) == 0);
+    TEST_CHECK(t, last > 0);
+    TEST_CHECK(t, ledge_jump(&m, (i32)last + 50, &last) == 1);
+    TEST_CHECK(t, ledge_jump(&m, (i32)last + 120, &last) == 0);
+}
+
+static f32 walk_into_step(const MoveTuning* m, f32 step_h, f32* x_out) {
+    world_floor(&g_tw);
+    coll_add_box(&g_tw, V3(2, step_h * 0.5f, 0), V3(1, step_h * 0.5f, 2), quat_identity());
+    PlayerState s = spawn_settled(V3(0, 0.02f, 0), YAW_PLUS_X, m, &g_tw);
+    PlayerCmd c = cmd_none(YAW_PLUS_X);
+    c.move_fwd = 1;
+    tick_n(&s, c, 400, m, &g_tw);
+    *x_out = s.pos.x;
+    return s.pos.y;
+}
+
+static void test_step_up(TestContext* t) {
+    MoveTuning m = test_tuning();
+    f32 x;
+    TEST_NEAR(t, walk_into_step(&m, 0.3f, &x), 0.3 + m.collision_skin, 0.01);
+    TEST_CHECK(t, x > 1.5f);
+    TEST_NEAR(t, walk_into_step(&m, 0.4f, &x), 0.4 + m.collision_skin, 0.01);
+    TEST_CHECK(t, walk_into_step(&m, 0.5f, &x) < 0.05f);
+    TEST_CHECK(t, x < 1.0f - m.capsule_radius + 0.01f);
+}
+
+static void add_ramp(CollWorld* w, f32 deg) {
+    f32 th = deg_to_rad(deg);
+    vec3 n = V3(0, std::cos(th), std::sin(th));
+    coll_add_box(w, V3(0, 0, 0) - n * 0.5f, V3(5, 0.5f, 20), quat_from_to(V3(0, 1, 0), n));
+}
+
+static void test_slopes(TestContext* t) {
+    MoveTuning m = test_tuning();
+    coll_clear(&g_tw);
+    add_ramp(&g_tw, 30);
+    PlayerState s = spawn_settled(V3(0, 0.3f, 0), 0, &m, &g_tw);
+    tick_n(&s, cmd_none(), 600, &m, &g_tw);  // let the landing slide settle
+    TEST_CHECK(t, (s.flags & PF_GROUNDED) != 0);
+    vec3 p0 = s.pos;
+    tick_n(&s, cmd_none(), 2000, &m, &g_tw);
+    TEST_CHECK(t, (s.flags & PF_GROUNDED) != 0);
+    TEST_CHECK(t, length(s.pos - p0) < 0.01f);
+    // Walking up it stays grounded.
+    PlayerCmd up = cmd_none(0);  // forward = -Z, uphill
+    up.move_fwd = 1;
+    tick_n(&s, up, 500, &m, &g_tw);
+    TEST_CHECK(t, (s.flags & PF_GROUNDED) && s.pos.y > p0.y + 1.0f);
+
+    coll_clear(&g_tw);
+    add_ramp(&g_tw, 60);
+    player_spawn(&s, V3(0, 1.0f, 0), 0, &m);
+    tick_n(&s, cmd_none(), 1000, &m, &g_tw);
+    TEST_CHECK(t, !(s.flags & PF_GROUNDED));
+    TEST_CHECK(t, s.pos.y < -1.0f && s.pos.z > 0.5f);  // slid down the steep face
+    TEST_CHECK(t, !penetrating(&s, &m, &g_tw));
+}
+
+static void test_walls_and_corners(TestContext* t) {
+    MoveTuning m = test_tuning();
+    world_floor(&g_tw);
+    coll_add_box(&g_tw, V3(2.5f, 1.5f, 0), V3(0.5f, 1.5f, 20), quat_identity());  // wall face at x = 2
+    PlayerState s = spawn_settled(V3(0, 0.02f, 0), 0, &m, &g_tw);
+    PlayerCmd c = cmd_none(-PI32 * 0.25f);  // forward = 45 degrees between -Z and +X
+    c.move_fwd = 1;
+    for (u32 i = 0; i < 1000; ++i) {
+        player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+        TEST_CHECK(t, s.pos.x <= 2.0f - m.capsule_radius + 1e-3f);
+    }
+    TEST_CHECK(t, s.pos.z < -3.0f);
+    TEST_CHECK(t, (s.flags & PF_GROUNDED) != 0);
+
+    // A 60 degree V corner: walking into it stops cleanly, no jitter, no penetration.
+    world_floor(&g_tw);
+    vec3 apex = V3(0, 1.5f, -5);
+    f32 a = deg_to_rad(30);
+    coll_add_box(&g_tw, apex + V3(std::sin(a), 0, std::cos(a)) * 4.0f, V3(0.25f, 1.5f, 4), quat_axis_angle(V3(0, 1, 0), a));
+    coll_add_box(&g_tw, apex + V3(-std::sin(a), 0, std::cos(a)) * 4.0f, V3(0.25f, 1.5f, 4), quat_axis_angle(V3(0, 1, 0), -a));
+    s = spawn_settled(V3(0, 0.02f, 2), 0, &m, &g_tw);
+    c = cmd_none(0);
+    c.move_fwd = 1;
+    tick_n(&s, c, 2000, &m, &g_tw);
+    vec3 p1 = s.pos;
+    tick_n(&s, c, 200, &m, &g_tw);
+    TEST_CHECK(t, length(s.pos - p1) < 1e-3f);
+    TEST_CHECK(t, !penetrating(&s, &m, &g_tw));
+    TEST_CHECK(t, s.pos.z < 0.0f);
+}
+
+static void test_crouch_tunnel(TestContext* t) {
+    MoveTuning m = test_tuning();
+    world_floor(&g_tw);
+    coll_add_box(&g_tw, V3(6, 1.55f, 0), V3(4, 0.25f, 3), quat_identity());  // roof 1.3 m up, x = 2..10
+    PlayerState s = spawn_settled(V3(0, 0.02f, 0), YAW_PLUS_X, &m, &g_tw);
+    PlayerCmd c = cmd_none(YAW_PLUS_X);
+    c.move_fwd = 1;
+    c.buttons = BTN_CROUCH;
+    c.pressed = BTN_CROUCH;
+    f32 top = 0;
+    for (u32 i = 0; i < 1500; ++i) {
+        player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+        c.pressed = 0;
+        top = maxf(top, player_tangent_speed(&s));
+    }
+    TEST_CHECK(t, top <= m.crouch_wish_speed + 1e-3f);
+    TEST_CHECK(t, s.pos.x > 3.0f && s.pos.x < 8.0f);  // inside the tunnel
+    c.buttons = 0;  // try to stand under the roof
+    tick_n(&s, c, 100, &m, &g_tw);
+    TEST_CHECK(t, (s.flags & PF_CROUCHED) && s.height == m.capsule_crouch_height);
+    tick_n(&s, c, 2000, &m, &g_tw);  // walk out the far side and stand up
+    TEST_CHECK(t, s.pos.x > 10.5f);
+    TEST_CHECK(t, !(s.flags & PF_CROUCHED) && s.height == m.capsule_height);
+    TEST_CHECK(t, !penetrating(&s, &m, &g_tw));
+}
+
+static f32 jump_at_ledge(const MoveTuning* m, bool crouch_jump) {
+    world_floor(&g_tw);
+    coll_add_box(&g_tw, V3(2.5f, 0.85f, 0), V3(1.5f, 0.85f, 3), quat_identity());  // 1.7 m ledge, face at x = 1
+    PlayerState s = spawn_settled(V3(-0.5f, 0.02f, 0), YAW_PLUS_X, m, &g_tw);
+    s.vel = V3(3, 0, 0);
+    PlayerCmd c = cmd_none(YAW_PLUS_X);
+    c.move_fwd = 1;
+    c.pressed = BTN_JUMP;
+    for (u32 i = 0; i < 1500; ++i) {
+        if (crouch_jump && i == 60) {
+            c.buttons |= BTN_CROUCH;
+            c.pressed |= BTN_CROUCH;
+        }
+        player_tick(&s, &c, m, &g_tw, TICK, nullptr);
+        c.pressed = 0;
+    }
+    return s.pos.y;
+}
+
+static void test_crouch_jump(TestContext* t) {
+    MoveTuning m = test_tuning();
+    TEST_CHECK(t, jump_at_ledge(&m, false) < 0.1f);
+    TEST_NEAR(t, jump_at_ledge(&m, true), 1.7 + m.collision_skin, 0.01);
+}
+
+static void test_slide(TestContext* t) {
+    MoveTuning m = test_tuning();
+    world_floor(&g_tw);
+    PlayerState s = spawn_settled(V3(0, 0.02f, 0), YAW_PLUS_X, &m, &g_tw);
+    s.vel = V3(12, 0, 0);
+    PlayerCmd c = cmd_none(YAW_PLUS_X);
+    c.buttons = c.pressed = BTN_CROUCH;
+    player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+    TEST_CHECK(t, (s.flags & PF_SLIDING) != 0);
+    c.pressed = 0;
+    tick_n(&s, c, 499, &m, &g_tw);
+    TEST_CHECK(t, (s.flags & PF_SLIDING) != 0);
+    TEST_NEAR(t, player_tangent_speed(&s), 12.0 * std::exp(-0.8 * 0.5), 0.05);
+    // Slide-hop keeps the speed.
+    f32 before = player_tangent_speed(&s);
+    c.pressed = BTN_JUMP;
+    player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+    TEST_CHECK(t, !(s.flags & PF_GROUNDED) && !(s.flags & PF_SLIDING));
+    TEST_CHECK(t, player_tangent_speed(&s) >= before - 1e-3f);
+    // Below the entry speed, crouch is just a crouch.
+    s = spawn_settled(V3(0, 0.02f, 0), YAW_PLUS_X, &m, &g_tw);
+    s.vel = V3(6, 0, 0);
+    c.pressed = BTN_CROUCH;
+    player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+    TEST_CHECK(t, (s.flags & PF_CROUCHED) && !(s.flags & PF_SLIDING));
+    // Sliding down a 30 degree slope speeds up (gravity along it beats slide friction).
+    coll_clear(&g_tw);
+    add_ramp(&g_tw, 30);
+    s = spawn_settled(V3(0, 3.3f, -5), 0, &m, &g_tw);
+    f32 th = deg_to_rad(30);
+    s.vel = V3(0, -std::sin(th), std::cos(th)) * 10.0f;  // downhill is +Z
+    c = cmd_none(0);
+    c.buttons = c.pressed = BTN_CROUCH;
+    player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+    c.pressed = 0;
+    tick_n(&s, c, 500, &m, &g_tw);
+    TEST_CHECK(t, (s.flags & PF_SLIDING) != 0);
+    TEST_CHECK(t, length(s.vel) > 11.0f);
+}
+
+static void test_surf(TestContext* t) {
+    MoveTuning m = test_tuning();
+    coll_clear(&g_tw);
+    f32 th = deg_to_rad(60);
+    vec3 n = V3(std::sin(th), std::cos(th), 0);  // face toward +X and up
+    coll_add_box(&g_tw, -n * 0.5f, V3(20, 0.5f, 40), quat_from_to(V3(0, 1, 0), n));
+    PlayerState s = {};
+    player_spawn(&s, V3(1.5f, 1.0f, 10), 0, &m);
+    s.vel = V3(-2, 0, -12);
+    PlayerCmd c = cmd_none(0);
+    c.move_side = -1;  // hold into the ramp
+    f32 z0 = s.pos.z;
+    for (u32 i = 0; i < 500; ++i) {
+        player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+        TEST_CHECK(t, !(s.flags & PF_GROUNDED));
+    }
+    TEST_CHECK(t, s.vel.z < -11.5f);
+    TEST_CHECK(t, z0 - s.pos.z > 5.5f);
+    TEST_CHECK(t, !penetrating(&s, &m, &g_tw));
+}
+
+static void test_no_tunnelling(TestContext* t) {
+    MoveTuning m = test_tuning();
+    world_floor(&g_tw);
+    coll_add_box(&g_tw, V3(5, 2, 0), V3(0.025f, 2, 5), quat_identity());  // 5 cm wall
+    PlayerState s = spawn_settled(V3(0, 0.02f, 0), YAW_PLUS_X, &m, &g_tw);
+    s.vel = V3(300, 0, 0);
+    tick_n(&s, cmd_none(YAW_PLUS_X), 1000, &m, &g_tw);
+    TEST_CHECK(t, s.pos.x < 5.0f - 0.025f - m.capsule_radius + 1e-3f);
+    s.vel = V3(300, 40, 0);
+    PlayerCmd c = cmd_none(YAW_PLUS_X);
+    tick_n(&s, c, 1000, &m, &g_tw);
+    TEST_CHECK(t, s.pos.x < 5.0f);
+}
+
+// --- map, robustness, replays ------------------------------------------------------------------
+
+// Drops the player at random spots over the test map and runs random inputs: the capsule must
+// never end a tick inside geometry, and nothing may go NaN.
+static void test_map_stress(TestContext* t) {
+    MoveTuning m = test_tuning();
+    test_map_build(&g_tmap, &g_tw);
+    TEST_CHECK(t, g_tw.dropped == 0 && g_tmap.count > 50);
+    SimWorld world = {&g_tw, g_tmap.spawn_pos, g_tmap.spawn_yaw};
+    TestRng rng = {99};
+    u32 bad = 0, nan = 0;
+    for (u32 run = 0; run < 24; ++run) {
+        PlayerState s = {};
+        player_spawn(&s, V3(rng_f32(&rng, -60, 100), rng_f32(&rng, 0.5f, 14), rng_f32(&rng, -60, 35)), 0, &m);
+        if (penetrating(&s, &m, &g_tw)) continue;  // spawned inside something
+        PlayerCmd c = {};
+        for (u32 i = 0; i < 1500; ++i) {
+            if (i % 150 == 0) {
+                c.yaw = rng_f32(&rng, -PI32, PI32);
+                c.move_fwd = rng_f32(&rng, -1, 1);
+                c.move_side = rng_f32(&rng, -1, 1);
+                c.buttons = (rng_next(&rng) & 3) == 0 ? BTN_CROUCH : 0;
+                c.pressed = (rng_next(&rng) & 1) ? BTN_JUMP : 0;
+                if (rng_next(&rng) % 4 == 0) s.vel += V3(rng_f32(&rng, -15, 15), 0, rng_f32(&rng, -15, 15));
+            } else {
+                c.pressed = 0;
+            }
+            sim_step(&s, &c, &m, &world, TICK, nullptr);
+            if (!std::isfinite(s.pos.x) || !std::isfinite(s.vel.x)) nan += 1;
+            if (penetrating(&s, &m, &g_tw)) bad += 1;
+        }
+    }
+    TEST_CHECK(t, nan == 0);
+    TEST_CHECK(t, bad == 0);
+}
+
+// A scripted run over the test map: strafe-jumps with sweeping yaw, crouches and slides.
+static PlayerCmd scripted_cmd(u32 i) {
+    PlayerCmd c = {};
+    c.yaw = 0.8f * std::sin((f32)i * 0.003f);
+    c.pitch = 0.2f * std::sin((f32)i * 0.001f);
+    c.move_fwd = (i / 700) % 3 == 2 ? 0.0f : 1.0f;
+    c.move_side = std::sin((f32)i * 0.003f) > 0 ? 1.0f : -1.0f;
+    if (i % 400 == 10) c.pressed |= BTN_JUMP;
+    if ((i / 900) % 2 == 1) c.buttons |= BTN_CROUCH;
+    if (i % 900 == 0 && (i / 900) % 2 == 1) c.pressed |= BTN_CROUCH;
+    return c;
+}
+
+static void test_replay_exact(TestContext* t) {
+    MoveTuning m = test_tuning();
+    test_map_build(&g_tmap, &g_tw);
+    SimWorld world = {&g_tw, g_tmap.spawn_pos, g_tmap.spawn_yaw};
+    PlayerState s = {};
+    player_spawn(&s, g_tmap.spawn_pos, g_tmap.spawn_yaw, &m);
+    replay_begin(&g_trec, &s, &m, TICK, world.spawn_pos, world.spawn_yaw, "test");
+    for (u32 i = 0; i < 4000; ++i) {
+        PlayerCmd c = scripted_cmd(i);
+        sim_step(&s, &c, &m, &world, TICK, nullptr);
+        TEST_CHECK(t, replay_add(&g_trec, &c, &s));
+    }
+    replay_set_end(&g_trec, &s);
+    TEST_CHECK(t, s.jumps > 3 && length(s.pos - g_tmap.spawn_pos) > 5.0f);
+
+    PlayerState out;
+    ReplayPlayback pb;
+    TEST_CHECK(t, replay_run(&g_trec, &g_tw, &out, &pb));
+    TEST_CHECK(t, pb.end_checked && pb.end_matches && pb.mismatch_tick == 0);
+    TEST_CHECK(t, memcmp(&out, &s, sizeof(PlayerState)) == 0);
+
+    // Round trip through the file format.
+    u64 size = replay_serialized_size(&g_trec);
+    TEST_CHECK(t, size <= sizeof(g_tbuf));
+    u8* at = g_tbuf;
+    memcpy(at, &g_trec.h, sizeof(ReplayHeader));
+    at += sizeof(ReplayHeader);
+    memcpy(at, g_trec.cmds, g_trec.h.tick_count * sizeof(PlayerCmd));
+    at += g_trec.h.tick_count * sizeof(PlayerCmd);
+    memcpy(at, g_trec.checks, g_trec.h.check_count * sizeof(vec3));
+    char why[160];
+    TEST_CHECK(t, replay_load(&g_tplay, g_tbuf, size, why, sizeof(why)));
+    TEST_CHECK(t, replay_run(&g_tplay, &g_tw, &out, &pb));
+    TEST_CHECK(t, !replay_load(&g_tplay, g_tbuf, size - 1, why, sizeof(why)));
+
+    // A changed command must be detected as a divergence.
+    g_tplay.cmds[1000].move_side = -g_tplay.cmds[1000].move_side;
+    g_tplay.cmds[1000].yaw += 0.5f;
+    TEST_CHECK(t, !replay_run(&g_tplay, &g_tw, &out, &pb));
+    TEST_CHECK(t, pb.mismatch_tick > 1000 && pb.mismatch_tick <= 1008 + REPLAY_CHECK_EVERY);
+}
+
+static const TestCase g_game_tests[] = {
+    {"coll.closest_point_triangle", test_closest_point_triangle},
+    {"coll.segment_triangle", test_segment_triangle},
+    {"coll.sweep_basic", test_sweep_basic},
+    {"coll.sweep_vs_sampling", test_sweep_vs_sampling},
+    {"move.run_and_stop", test_run_and_stop},
+    {"move.jump_height", test_jump_height},
+    {"move.air_strafe", test_air_strafe},
+    {"move.bunny_hop", test_bunny_hop},
+    {"move.jump_buffer", test_jump_buffer},
+    {"move.coyote_time", test_coyote_time},
+    {"move.step_up", test_step_up},
+    {"move.slopes", test_slopes},
+    {"move.walls_and_corners", test_walls_and_corners},
+    {"move.crouch_tunnel", test_crouch_tunnel},
+    {"move.crouch_jump", test_crouch_jump},
+    {"move.slide", test_slide},
+    {"move.surf", test_surf},
+    {"move.no_tunnelling", test_no_tunnelling},
+    {"map.stress", test_map_stress},
+    {"replay.exact", test_replay_exact},
+};
