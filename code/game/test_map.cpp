@@ -4,10 +4,14 @@
 
 #include <cmath>
 
+#include "core/mesh_gen.h"
+#include "game/game_api.h"
+
 static void add_box(TestMap* m, vec3 center, vec3 half, quat rot, vec3 rgb, f32 checker, u32 kind = MAP_PLAIN,
                     f32 value = 0) {
     if (m->count >= MAP_MAX_BOXES) return;
     MapBox* b = &m->boxes[m->count++];
+    b->mesh = MESH_CUBE;
     b->center = center;
     b->half = half;
     b->rot = rot;
@@ -32,6 +36,8 @@ static void add_slab(TestMap* m, vec3 a, vec3 b, vec3 normal, f32 width, f32 thi
 
 void test_map_build(TestMap* m, CollWorld* w) {
     m->count = 0;
+    m->has_gravity = false;
+    gravity_clear(&m->gravity);
     m->spawn_pos = V3(0, 0.02f, 0);
     m->spawn_yaw = 0;
     const quat I = quat_identity();
@@ -181,3 +187,73 @@ vec4 test_map_color(const MapBox* b, const MoveTuning* m) {
     }
     return b->color;
 }
+
+// ---------------------------------------------------------------------------------------------
+// M2 planetoid map
+
+static vec3 g_ico[ICOSPHERE_VERTS];
+
+static void add_planet(TestMap* m, CollWorld* w, vec3 center, f32 radius, vec3 rgb) {
+    if (m->count >= MAP_MAX_BOXES) return;
+    MapBox* b = &m->boxes[m->count++];
+    *b = {};
+    b->mesh = MESH_SPHERE;
+    b->center = center;
+    b->half = V3(radius, radius, radius);
+    b->rot = quat_identity();
+    b->color = V4(rgb, 0.7f);
+    u32 n = icosphere_build(ICOSPHERE_SUBDIV, g_ico);
+    for (u32 i = 0; i + 2 < n; i += 3)
+        coll_add_tri(w, center + g_ico[i] * radius, center + g_ico[i + 1] * radius, center + g_ico[i + 2] * radius);
+}
+
+void planet_map_build(TestMap* m, CollWorld* w) {
+    m->count = 0;
+    coll_clear(w);
+    m->has_gravity = true;
+    GravityWorld* g = &m->gravity;
+    gravity_clear(g);
+    m->spawn_pos = V3(0, 0.02f, 0);
+    m->spawn_yaw = 0;
+    const quat I = quat_identity();
+    const f32 G = 25.0f;
+
+    // Start platform with ordinary downward gravity (priority 1 beats the planets near it).
+    add_box(m, V3(0, -0.5f, 0), V3(6, 0.5f, 6), I, V3(0.45f, 0.47f, 0.52f), 1.0f);
+    GravityField* f = gravity_add(g, GRAV_PLANAR, V3(0, -5, 0), 0, G, 1);
+    f->half = V3(9, 15, 9);
+
+    // Planet A, straight ahead and a little below: jump off the platform's far edge to reach it.
+    vec3 a = V3(0, -8, -34);
+    add_planet(m, w, a, 10, V3(0.35f, 0.7f, 0.4f));
+    gravity_add(g, GRAV_POINT, a, 26, G, 0)->blend = 4;
+
+    // Planet B, small and far: its field overlaps A's, so you can fall from one to the other.
+    vec3 b = V3(28, 6, -58);
+    add_planet(m, w, b, 6, V3(0.35f, 0.55f, 0.9f));
+    gravity_add(g, GRAV_POINT, b, 18, G, 0)->blend = 4;
+
+    // Cube planet C: rounded-box gravity, so every face is "down" and you can walk over edges.
+    vec3 cc = V3(-30, -4, -62);
+    add_box(m, cc, V3(6, 6, 6), I, V3(0.95f, 0.6f, 0.25f), 0.8f);
+    f = gravity_add(g, GRAV_ROUNDED_BOX, cc, 14, G, 0);
+    f->half = V3(6, 6, 6);
+    f->blend = 4;
+
+    // Pillar P: line gravity toward its axis, so you can run around it.
+    vec3 p = V3(28, -4, -20);
+    add_box(m, p, V3(1.5f, 14, 1.5f), I, V3(0.6f, 0.45f, 0.9f), 0.8f);
+    f = gravity_add(g, GRAV_LINE, p, 9, G, 0);
+    f->length = 14;
+    f->blend = 3;
+
+    for (u32 i = 0; i < m->count; ++i)
+        if (m->boxes[i].mesh == MESH_CUBE) coll_add_box(w, m->boxes[i].center, m->boxes[i].half, m->boxes[i].rot);
+}
+
+void map_build(u32 id, TestMap* map, CollWorld* world) {
+    if (id == MAP_PLANETS) planet_map_build(map, world);
+    else test_map_build(map, world);
+}
+
+const char* map_name(u32 id) { return id == MAP_PLANETS ? "planetoids (M2)" : "flat test map (M1)"; }

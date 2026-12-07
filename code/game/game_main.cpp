@@ -10,6 +10,7 @@
 #include "game/replay.cpp"
 #include "game/test_map.cpp"
 #include "physics/collision.cpp"
+#include "physics/gravity.cpp"
 
 #include <cstring>
 
@@ -24,7 +25,7 @@
 #endif
 
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 3u
+#define GAME_STATE_LAYOUT 4u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {
@@ -73,6 +74,7 @@ struct GameState {
     char last_tuning_file[32];
     char last_tuning_status[160];
 
+    u32 map_id;  // MapId
     TestMap map;
     CollWorld world;
     SimWorld sim;
@@ -165,6 +167,9 @@ static void set_fallback_tuning(GameState* s) {
     m.auto_hop = 0;
     m.wheel_jump = 1;
     m.void_height = -50;
+    m.snap_full_speed = 8;
+    m.snap_zero_speed = 16;
+    m.void_time_s = 1.0f;
 }
 
 static void set_replay_msg(GameState* s, const char* msg) {
@@ -176,6 +181,7 @@ static void set_replay_msg(GameState* s, const char* msg) {
 static void start_recording(GameState* s) {
     replay_begin(&s->rec, &s->player, &s->move, s->tick_dt > 0 ? s->tick_dt : 0.001f, s->sim.spawn_pos,
                  s->sim.spawn_yaw, build_tag());
+    s->rec.h.map_id = s->map_id;
     s->rec_on = true;
 }
 
@@ -193,14 +199,16 @@ static void init_state(GameState* s) {
     s->layout_version = GAME_STATE_LAYOUT;
     set_fallback_tuning(s);
     s->tick_dt = 0.001f;
+    s->map_id = MAP_PLANETS;  // M2 is what is being reviewed; M switches back to the flat map
 }
 
 static void build_world(GameState* s) {
-    test_map_build(&s->map, &s->world);
+    map_build(s->map_id, &s->map, &s->world);
     s->sim.coll = &s->world;
+    s->sim.grav = s->map.has_gravity ? &s->map.gravity : nullptr;
     s->sim.spawn_pos = s->map.spawn_pos;
     s->sim.spawn_yaw = s->map.spawn_yaw;
-    LOGI("test map: %u boxes, %u collision triangles%s", s->map.count, s->world.count,
+    LOGI("map %s: %u pieces, %u collision triangles, %u gravity fields%s", map_name(s->map_id), s->map.count, s->world.count, s->map.has_gravity ? s->map.gravity.count : 0,
          s->world.dropped ? " (SOME DROPPED: raise COLL_MAX_TRIS)" : "");
 }
 
@@ -299,6 +307,9 @@ static void on_tuning(GameMemory* memory, const char* file, const char* text, u6
             {"auto_hop", &m->auto_hop},
             {"wheel_jump", &m->wheel_jump},
             {"void_height", &m->void_height},
+            {"snap_full_speed", &m->snap_full_speed},
+            {"snap_zero_speed", &m->snap_zero_speed},
+            {"void_time_s", &m->void_time_s},
         };
         apply_tuning(s, file, text, len, b, ARRAY_COUNT(b));
         m->capsule_radius = clampf(m->capsule_radius, 0.05f, 2.0f);
@@ -425,6 +436,10 @@ static void save_replay(GameState* s) {
 }
 
 static void begin_playback(GameState* s) {
+    if (s->play.h.map_id != s->map_id && s->play.h.map_id < MAP_COUNT) {
+        s->map_id = s->play.h.map_id;
+        build_world(s);
+    }
     s->pb = {};
     s->player = s->play.h.start;
     s->eye = s->eye_prev = player_eye(&s->player);
@@ -450,6 +465,14 @@ static void tick(GameMemory* memory, const TickInput* in) {
 
     // Game hotkeys.
     if (in->key_pressed[KEY_F4]) s->overlay = !s->overlay;
+    if (in->key_pressed['M'] && s->mode != MODE_REPLAY) {
+        s->map_id = (s->map_id + 1) % MAP_COUNT;
+        build_world(s);
+        s->mode = MODE_PLAY;
+        spawn_player(s);
+        start_recording(s);
+        LOGI("switched to %s", map_name(s->map_id));
+    }
     if (in->key_pressed['N'] && s->mode != MODE_REPLAY) {
         if (s->mode == MODE_NOCLIP) {
             // Drop the player where the fly camera is.
@@ -570,7 +593,7 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
 
     out->camera_pos = lerp(s->eye_prev, s->eye, a);
     f32 limit = deg_to_rad(s->cam.pitch_limit_deg);
-    out->camera_basis = quat_from_to(V3(0, 1, 0), p.up);
+    out->camera_basis = s->mode == MODE_NOCLIP ? quat_identity() : p.frame;
     if (s->mode == MODE_REPLAY) {
         out->camera_yaw = p.yaw;
         out->camera_pitch = p.pitch;
@@ -599,8 +622,8 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
     for (u32 i = 0; i < s->map.count && out->mesh_count < RENDER_MAX_MESHES; ++i) {
         const MapBox* b = &s->map.boxes[i];
         DrawMesh* d = &out->meshes[out->mesh_count++];
-        d->mesh = MESH_CUBE;
-        d->model = mat4_trs(b->center, b->rot, b->half * 2.0f);
+        d->mesh = b->mesh;
+        d->model = mat4_trs(b->center, b->rot, b->mesh == MESH_CUBE ? b->half * 2.0f : b->half);
         vec4 c = test_map_color(b, &s->move);
         c.w *= sc.checker;
         d->color = c;
@@ -616,6 +639,14 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
         vec3 feet = p.pos;
         if (p.flags & PF_GROUNDED) e->draw_arrow(feet, feet + p.ground_normal * 0.6f, V4(0.3f, 1, 0.4f, 1));
         e->draw_arrow(feet + p.up * 0.05f, feet + p.up * 0.05f + p.vel * 0.2f, V4(1, 0.9f, 0.2f, 1));
+        // Gravity: field shapes and the pull where you stand.
+        if (s->map.has_gravity) {
+            for (u32 i = 0; i < s->map.gravity.count; ++i) {
+                const GravityField* gf = &s->map.gravity.fields[i];
+                if (gf->shape == GRAV_POINT || gf->shape == GRAV_INV_SPHERE) e->draw_sphere(gf->center, gf->radius, V4(0.3f, 0.9f, 1.0f, 0.25f));
+            }
+        }
+        e->draw_arrow(feet + p.body_up * 1.0f, feet + p.body_up * 1.0f - p.up * 0.8f, V4(0.3f, 0.9f, 1.0f, 1));
         e->draw_capsule(feet + p.up * s->move.capsule_radius, feet + p.up * (p.height - s->move.capsule_radius),
                         s->move.capsule_radius, V4(1, 0.5f, 0.9f, 0.5f));
     }
@@ -644,11 +675,11 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
     else
         str_format(rec, sizeof(rec), "recording %.1f s", s->rec_on ? s->rec.h.tick_count * s->rec.h.dt : 0.0f);
     str_format(text, sizeof(text),
-               "M1 movement  %s  |  %s  |  speed %.2f m/s  max %.2f  vertical %+.2f  |  jumps %u  respawns %u\n"
+               "%s  |  %s  |  %s  |  speed %.2f m/s  max %.2f  vertical %+.2f  |  jumps %u  respawns %u\n"
                "pos %.2f %.2f %.2f  |  %s  |  game.dll load #%u  state %.1f MB  |  tuning %u events, last %s: %s\n"
                "WASD move  Space/wheel jump  Ctrl/C crouch (slide at speed)  R respawn  N noclip  F4 overlay  "
-               "F7 save replay  F9 instant replay  Shift+F9 play saved",
-               mode, state_name(&p), speed, s->max_speed, dot(p.vel, p.up), p.jumps, p.respawns, p.pos.x, p.pos.y,
+               "F7 save replay  F9 instant replay  Shift+F9 play saved  M switch map",
+               map_name(s->map_id), mode, state_name(&p), speed, s->max_speed, dot(p.vel, p.up), p.jumps, p.respawns, p.pos.x, p.pos.y,
                p.pos.z, rec, s->load_count, (f64)sizeof(GameState) / (1024.0 * 1024.0), s->tuning_events,
                s->last_tuning_file[0] ? s->last_tuning_file : "-", s->last_tuning_status);
     e->draw_text(x, y, V4(0.85f, 0.9f, 1.0f, 1), text);

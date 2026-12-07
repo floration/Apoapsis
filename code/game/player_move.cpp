@@ -21,9 +21,12 @@
 static inline vec3 vmin3(vec3 a, vec3 b) { return V3(minf(a.x, b.x), minf(a.y, b.y), minf(a.z, b.z)); }
 static inline vec3 vmax3(vec3 a, vec3 b) { return V3(maxf(a.x, b.x), maxf(a.y, b.y), maxf(a.z, b.z)); }
 
-vec3 gravity_at(vec3 p, const MoveTuning* m) {
-    (void)p;
-    return V3(0, -m->default_gravity, 0);
+GravitySample gravity_at(vec3 p, const MoveTuning* m, const GravityWorld* grav) {
+    if (grav) return gravity_sample(grav, p);
+    GravitySample s = {};
+    s.g = V3(0, -m->default_gravity, 0);
+    s.field = -1;
+    return s;
 }
 
 Capsule player_capsule(const PlayerState* s, f32 radius) {
@@ -35,7 +38,7 @@ Capsule player_capsule(const PlayerState* s, f32 radius) {
     return c;
 }
 
-vec3 player_eye(const PlayerState* s) { return s->pos + s->up * s->eye; }
+vec3 player_eye(const PlayerState* s) { return s->pos + s->body_up * s->eye; }
 
 f32 player_tangent_speed(const PlayerState* s) { return length(reject_from(s->vel, s->up)); }
 
@@ -43,7 +46,9 @@ void player_spawn(PlayerState* s, vec3 pos, f32 yaw, const MoveTuning* m) {
     u32 respawns = s->respawns, jumps = s->jumps, ticks = s->ticks;
     *s = {};
     s->pos = pos;
-    s->up = normalize_or(-gravity_at(pos, m), V3(0, 1, 0));
+    s->up = V3(0, 1, 0);  // the first tick samples the real gravity
+    s->body_up = s->up;
+    s->frame = quat_identity();
     s->ground_normal = s->up;
     s->yaw = yaw;
     s->height = m->capsule_height;
@@ -285,13 +290,43 @@ static bool try_uncrouch(const MoveCtx* c, PlayerState* s, f32 stand_h, bool gro
     return true;
 }
 
-void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const CollWorld* w, f32 dt,
-                 PlayerDebug* dbg) {
+void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const CollWorld* w,
+                 const GravityWorld* grav, f32 dt, PlayerDebug* dbg) {
     if (dbg) *dbg = {};
     s->ticks += 1;
-    vec3 g = gravity_at(s->pos, m);
-    s->up = normalize_or(-g, V3(0, 1, 0));
+    // Local frame: physics up from gravity at the capsule's centre. In the void there is no
+    // gravity and up stays as it was (momentum carries you).
+    GravitySample gs = gravity_at(s->pos + s->up * (s->height * 0.5f), m, grav);
+    vec3 g = gs.g;
+    if (gs.in_void) {
+        s->void_time += dt;
+    } else {
+        s->void_time = 0.0f;
+        vec3 new_up = normalize_or(-g, s->up);
+        // Rotate the ground state with the up change so it stays consistent.
+        if (dot(new_up, s->up) < 0.9999999f) s->ground_normal = quat_rotate(quat_from_to(s->up, new_up), s->ground_normal);
+        s->up = new_up;
+    }
     vec3 up = s->up;
+    // Body up slews toward physics up at a capped rate; the view frame is parallel transported
+    // with it (minimal rotation), so the aim never snaps or rolls when fields change.
+    {
+        f32 cosang = clampf(dot(s->body_up, up), -1.0f, 1.0f);
+        f32 ang = std::acos(cosang);
+        f32 max_step = m->body_up_slew_rad_per_s * dt;
+        vec3 next = up;
+        if (ang > max_step && ang > 1e-6f) {
+            vec3 axis = cross(s->body_up, up);
+            if (length_sq(axis) < 1e-12f) {  // opposite: any perpendicular axis
+                vec3 t, b;
+                basis_from_normal(s->body_up, &t, &b);
+                axis = t;
+            }
+            next = normalize_or(quat_rotate(quat_axis_angle(normalize_or_zero(axis), max_step), s->body_up), up);
+        }
+        s->frame = quat_normalize(quat_from_to(s->body_up, next) * s->frame);
+        s->body_up = next;
+    }
     f32 r = m->capsule_radius;
     f32 stand_h = maxf(m->capsule_height, 2.0f * r);
     f32 crouch_h = clampf(m->capsule_crouch_height, 2.0f * r, stand_h);
@@ -347,11 +382,10 @@ void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, cons
     }
     bool crouched = (s->flags & PF_CROUCHED) != 0;
 
-    // Wish direction in the tangent plane, from yaw.
-    quat basis = quat_from_to(V3(0, 1, 0), up);
-    quat yaw_q = basis * quat_axis_angle(V3(0, 1, 0), s->yaw);
-    vec3 fwd = quat_rotate(yaw_q, V3(0, 0, -1));
-    vec3 right = quat_rotate(yaw_q, V3(1, 0, 0));
+    // Wish direction in the tangent plane, from yaw in the view frame.
+    quat yaw_q = s->frame * quat_axis_angle(V3(0, 1, 0), s->yaw);
+    vec3 fwd = normalize_or_zero(reject_from(quat_rotate(yaw_q, V3(0, 0, -1)), up));
+    vec3 right = normalize_or_zero(reject_from(quat_rotate(yaw_q, V3(1, 0, 0)), up));
     vec3 wish = fwd * cmd->move_fwd + right * cmd->move_side;
     f32 wish_len = length(wish);
     vec3 wish_dir = wish_len > 1e-6f ? wish / wish_len : V3(0, 0, 0);
@@ -375,7 +409,9 @@ void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, cons
                 apply_friction(&s->vel, m->ground_friction, m->stop_speed, dt);
                 accelerate(&s->vel, ground_dir, wish_speed, wish_speed, m->ground_accel, dt);
             }
-            s->vel = reject_from(s->vel, n);
+            // Keep the speed while following the ground's curve (a planet turns under you).
+            f32 sp = length(s->vel);
+            s->vel = normalize_or_zero(reject_from(s->vel, n)) * sp;
         }
     } else {
         if (s->jump_buffer > 0.0f && !(s->flags & PF_JUMPED) && s->air_time <= m->coyote_time_s) do_jump(s, m, dbg);
@@ -394,7 +430,11 @@ void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, cons
     //    would drop off every stair edge and ledge lip; with it the feet act like a flat disc,
     //    as in Quake's box player.
     bool can_snap = !airborne;
-    f32 probe = 2.0f * c.skin + (can_snap ? m->ground_snap_distance : 0.0f);
+    // The snap shrinks as speed rises, so fast players launch off crests like ramps.
+    f32 snap_k = 1.0f;
+    if (m->snap_zero_speed > m->snap_full_speed)
+        snap_k = clampf((m->snap_zero_speed - move_speed(s)) / (m->snap_zero_speed - m->snap_full_speed), 0.0f, 1.0f);
+    f32 probe = 2.0f * c.skin + (can_snap ? m->ground_snap_distance * snap_k : 0.0f);
     f32 reach_down = maxf(probe, r + 2.0f * c.skin);
     vec3 down = -up * reach_down;
     SweepHit h = sweep(&c, s->pos, s->height, down);
@@ -440,7 +480,8 @@ void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, cons
     } else {
         s->flags &= ~(PF_GROUNDED | PF_SLIDING);
         s->air_time += dt;
-    }    if ((s->flags & PF_SLIDING) && move_speed(s) < m->slide_exit_speed) s->flags &= ~PF_SLIDING;
+    }
+    if ((s->flags & PF_SLIDING) && move_speed(s) < m->slide_exit_speed) s->flags &= ~PF_SLIDING;
     if (s->jump_buffer > 0.0f) s->jump_buffer = maxf(s->jump_buffer - dt, 0.0f);
 
     // Eye height eases toward the capsule's eye level (instant in the air, where it never jumps).
@@ -452,10 +493,11 @@ void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, cons
 
 void sim_step(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const SimWorld* world, f32 dt,
               PlayerDebug* dbg) {
-    player_tick(s, cmd, m, world->coll, dt, dbg);
+    player_tick(s, cmd, m, world->coll, world->grav, dt, dbg);
     bool bad = !std::isfinite(s->pos.x) || !std::isfinite(s->pos.y) || !std::isfinite(s->pos.z) ||
                !std::isfinite(s->vel.x) || !std::isfinite(s->vel.y) || !std::isfinite(s->vel.z);
-    if (bad || (cmd->pressed & BTN_RESPAWN) || dot(s->pos, s->up) < m->void_height) {
+    bool fell = world->grav ? s->void_time > m->void_time_s : s->pos.y < m->void_height;
+    if (bad || (cmd->pressed & BTN_RESPAWN) || fell) {
         s->respawns += 1;
         player_spawn(s, world->spawn_pos, world->spawn_yaw, m);  // the view resets to the spawn yaw
         if (dbg) dbg->respawned = true;

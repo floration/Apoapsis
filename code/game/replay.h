@@ -11,7 +11,7 @@
 #include "game/player_move.h"
 
 #define REPLAY_MAGIC 0x50525041u  // "APRP"
-#define REPLAY_VERSION 1u
+#define REPLAY_VERSION 2u
 #define REPLAY_MAX_TICKS (5u * 60u * 1000u)  // 5 minutes at 1000 Hz
 #define REPLAY_CHECK_EVERY 8u
 #define REPLAY_MAX_CHECKS (REPLAY_MAX_TICKS / REPLAY_CHECK_EVERY)
@@ -24,6 +24,7 @@ struct ReplayHeader {
     u32 tick_count;
     u32 check_count;
     u32 has_end;
+    u32 map_id;  // which test map (game/test_map.h MapId)
     vec3 spawn_pos;
     f32 spawn_yaw;
     MoveTuning tuning;
@@ -58,4 +59,4 @@ struct ReplayPlayback {
 // Plays tick `pb->index` into *s. Returns false when there are no ticks left.
 bool replay_step(const Replay* r, ReplayPlayback* pb, PlayerState* s, const SimWorld* world, PlayerDebug* dbg);
 // Plays the whole replay from its start. Returns true if every check and the end state matched.
-bool replay_run(const Replay* r, const CollWorld* coll, PlayerState* out, ReplayPlayback* pb);
+bool replay_run(const Replay* r, const CollWorld* coll, const GravityWorld* grav, PlayerState* out, ReplayPlayback* pb);

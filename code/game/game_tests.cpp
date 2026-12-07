@@ -8,6 +8,7 @@
 #include "game/replay.cpp"
 #include "game/test_map.cpp"
 #include "physics/collision.cpp"
+#include "physics/gravity.cpp"
 
 #include <cstring>
 
@@ -47,6 +48,9 @@ static MoveTuning test_tuning() {
     m.auto_hop = 0;
     m.wheel_jump = 1;
     m.void_height = -50;
+    m.snap_full_speed = 8;
+    m.snap_zero_speed = 16;
+    m.void_time_s = 1.0f;
     return m;
 }
 
@@ -72,7 +76,7 @@ static PlayerCmd cmd_none(f32 yaw = 0) {
 
 static void tick_n(PlayerState* s, PlayerCmd cmd, u32 n, const MoveTuning* m, const CollWorld* w) {
     for (u32 i = 0; i < n; ++i) {
-        player_tick(s, &cmd, m, w, TICK, nullptr);
+        player_tick(s, &cmd, m, w, nullptr, TICK, nullptr);
         cmd.pressed = 0;
     }
 }
@@ -233,7 +237,7 @@ static void test_run_and_stop(TestContext* t) {
     run.move_fwd = 1;
     f32 top = 0;
     for (u32 i = 0; i < 1000; ++i) {
-        player_tick(&s, &run, &m, &g_tw, TICK, nullptr);
+        player_tick(&s, &run, &m, &g_tw, nullptr, TICK, nullptr);
         top = maxf(top, player_tangent_speed(&s));
         if (!(s.flags & PF_GROUNDED)) break;
     }
@@ -258,7 +262,7 @@ static void test_jump_height(TestContext* t) {
     u32 air_ticks = 0;
     bool left = false;
     for (u32 i = 0; i < 2000; ++i) {
-        player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+        player_tick(&s, &c, &m, &g_tw, nullptr, TICK, nullptr);
         c.pressed = 0;
         apex = maxf(apex, s.pos.y - y0);
         if (!(s.flags & PF_GROUNDED)) {
@@ -294,7 +298,7 @@ static void test_air_strafe(TestContext* t) {
         vec3 rt = V3(-v.z, 0, v.x);  // velocity turned 90 degrees to the right
         vec3 wd = v * std::cos(th) + rt * std::sin(th);
         c.yaw = std::atan2(-wd.z, wd.x);  // right(yaw) = (cos yaw, 0, -sin yaw) = wd
-        player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+        player_tick(&s, &c, &m, &g_tw, nullptr, TICK, nullptr);
     }
     TEST_CHECK(t, !(s.flags & PF_GROUNDED));
     TEST_CHECK(t, player_tangent_speed(&s) > 9.0f);
@@ -313,7 +317,7 @@ static f32 hop_series(const MoveTuning* m, i32 press_offset_ticks, u32 hops) {
     s.vel = V3(10, 0, 0);
     PlayerCmd c = cmd_none();
     c.pressed = BTN_JUMP;
-    player_tick(&s, &c, m, &g_tw, TICK, nullptr);
+    player_tick(&s, &c, m, &g_tw, nullptr, TICK, nullptr);
     u32 done = 0;
     i32 since_land = -1;
     for (u32 i = 0; i < 20000 && done < hops; ++i) {
@@ -322,7 +326,7 @@ static f32 hop_series(const MoveTuning* m, i32 press_offset_ticks, u32 hops) {
         if (press_offset_ticks < 0 && falling) c.pressed = BTN_JUMP;
         if (press_offset_ticks >= 0 && since_land == press_offset_ticks) c.pressed = BTN_JUMP;
         bool was_air = !(s.flags & PF_GROUNDED);
-        player_tick(&s, &c, m, &g_tw, TICK, nullptr);
+        player_tick(&s, &c, m, &g_tw, nullptr, TICK, nullptr);
         if (was_air && (s.flags & PF_GROUNDED)) since_land = 0;
         else if (since_land >= 0) since_land += 1;
         if (c.pressed && (s.flags & PF_JUMPED)) {
@@ -349,7 +353,7 @@ static void drop_and_press(const MoveTuning* m, i32 press_at, u32* land_tick, u3
     for (u32 i = 0; i < 1000; ++i) {
         c.pressed = (i32)i == press_at ? BTN_JUMP : 0;
         bool was_air = !(s.flags & PF_GROUNDED);
-        player_tick(&s, &c, m, &g_tw, TICK, nullptr);
+        player_tick(&s, &c, m, &g_tw, nullptr, TICK, nullptr);
         if (was_air && (s.flags & PF_GROUNDED) && !*land_tick) *land_tick = i;
         if (*land_tick && i == *land_tick + 20) break;
     }
@@ -378,7 +382,7 @@ static u32 ledge_jump(const MoveTuning* m, i32 press_at, u32* last_on_ledge) {
     c.move_fwd = 1;
     for (u32 i = 0; i < 1000; ++i) {
         c.pressed = (i32)i == press_at ? BTN_JUMP : 0;
-        player_tick(&s, &c, m, &g_tw, TICK, nullptr);
+        player_tick(&s, &c, m, &g_tw, nullptr, TICK, nullptr);
         if (press_at < 0 && (s.flags & PF_GROUNDED) && s.pos.y > 2.5f) *last_on_ledge = i;
     }
     return s.jumps;
@@ -454,7 +458,7 @@ static void test_walls_and_corners(TestContext* t) {
     PlayerCmd c = cmd_none(-PI32 * 0.25f);  // forward = 45 degrees between -Z and +X
     c.move_fwd = 1;
     for (u32 i = 0; i < 1000; ++i) {
-        player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+        player_tick(&s, &c, &m, &g_tw, nullptr, TICK, nullptr);
         TEST_CHECK(t, s.pos.x <= 2.0f - m.capsule_radius + 1e-3f);
     }
     TEST_CHECK(t, s.pos.z < -3.0f);
@@ -488,7 +492,7 @@ static void test_crouch_tunnel(TestContext* t) {
     c.pressed = BTN_CROUCH;
     f32 top = 0;
     for (u32 i = 0; i < 1500; ++i) {
-        player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+        player_tick(&s, &c, &m, &g_tw, nullptr, TICK, nullptr);
         c.pressed = 0;
         top = maxf(top, player_tangent_speed(&s));
     }
@@ -516,7 +520,7 @@ static f32 jump_at_ledge(const MoveTuning* m, bool crouch_jump) {
             c.buttons |= BTN_CROUCH;
             c.pressed |= BTN_CROUCH;
         }
-        player_tick(&s, &c, m, &g_tw, TICK, nullptr);
+        player_tick(&s, &c, m, &g_tw, nullptr, TICK, nullptr);
         c.pressed = 0;
     }
     return s.pos.y;
@@ -535,7 +539,7 @@ static void test_slide(TestContext* t) {
     s.vel = V3(12, 0, 0);
     PlayerCmd c = cmd_none(YAW_PLUS_X);
     c.buttons = c.pressed = BTN_CROUCH;
-    player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+    player_tick(&s, &c, &m, &g_tw, nullptr, TICK, nullptr);
     TEST_CHECK(t, (s.flags & PF_SLIDING) != 0);
     c.pressed = 0;
     tick_n(&s, c, 499, &m, &g_tw);
@@ -544,14 +548,14 @@ static void test_slide(TestContext* t) {
     // Slide-hop keeps the speed.
     f32 before = player_tangent_speed(&s);
     c.pressed = BTN_JUMP;
-    player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+    player_tick(&s, &c, &m, &g_tw, nullptr, TICK, nullptr);
     TEST_CHECK(t, !(s.flags & PF_GROUNDED) && !(s.flags & PF_SLIDING));
     TEST_CHECK(t, player_tangent_speed(&s) >= before - 1e-3f);
     // Below the entry speed, crouch is just a crouch.
     s = spawn_settled(V3(0, 0.02f, 0), YAW_PLUS_X, &m, &g_tw);
     s.vel = V3(6, 0, 0);
     c.pressed = BTN_CROUCH;
-    player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+    player_tick(&s, &c, &m, &g_tw, nullptr, TICK, nullptr);
     TEST_CHECK(t, (s.flags & PF_CROUCHED) && !(s.flags & PF_SLIDING));
     // Sliding down a 30 degree slope speeds up (gravity along it beats slide friction).
     coll_clear(&g_tw);
@@ -561,7 +565,7 @@ static void test_slide(TestContext* t) {
     s.vel = V3(0, -std::sin(th), std::cos(th)) * 10.0f;  // downhill is +Z
     c = cmd_none(0);
     c.buttons = c.pressed = BTN_CROUCH;
-    player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+    player_tick(&s, &c, &m, &g_tw, nullptr, TICK, nullptr);
     c.pressed = 0;
     tick_n(&s, c, 500, &m, &g_tw);
     TEST_CHECK(t, (s.flags & PF_SLIDING) != 0);
@@ -581,7 +585,7 @@ static void test_surf(TestContext* t) {
     c.move_side = -1;  // hold into the ramp
     f32 z0 = s.pos.z;
     for (u32 i = 0; i < 500; ++i) {
-        player_tick(&s, &c, &m, &g_tw, TICK, nullptr);
+        player_tick(&s, &c, &m, &g_tw, nullptr, TICK, nullptr);
         TEST_CHECK(t, !(s.flags & PF_GROUNDED));
     }
     TEST_CHECK(t, s.vel.z < -11.5f);
@@ -611,7 +615,7 @@ static void test_map_stress(TestContext* t) {
     MoveTuning m = test_tuning();
     test_map_build(&g_tmap, &g_tw);
     TEST_CHECK(t, g_tw.dropped == 0 && g_tmap.count > 50);
-    SimWorld world = {&g_tw, g_tmap.spawn_pos, g_tmap.spawn_yaw};
+    SimWorld world = {&g_tw, nullptr, g_tmap.spawn_pos, g_tmap.spawn_yaw};
     TestRng rng = {99};
     u32 bad = 0, nan = 0;
     for (u32 run = 0; run < 24; ++run) {
@@ -655,7 +659,7 @@ static PlayerCmd scripted_cmd(u32 i) {
 static void test_replay_exact(TestContext* t) {
     MoveTuning m = test_tuning();
     test_map_build(&g_tmap, &g_tw);
-    SimWorld world = {&g_tw, g_tmap.spawn_pos, g_tmap.spawn_yaw};
+    SimWorld world = {&g_tw, nullptr, g_tmap.spawn_pos, g_tmap.spawn_yaw};
     PlayerState s = {};
     player_spawn(&s, g_tmap.spawn_pos, g_tmap.spawn_yaw, &m);
     replay_begin(&g_trec, &s, &m, TICK, world.spawn_pos, world.spawn_yaw, "test");
@@ -669,7 +673,7 @@ static void test_replay_exact(TestContext* t) {
 
     PlayerState out;
     ReplayPlayback pb;
-    TEST_CHECK(t, replay_run(&g_trec, &g_tw, &out, &pb));
+    TEST_CHECK(t, replay_run(&g_trec, &g_tw, nullptr, &out, &pb));
     TEST_CHECK(t, pb.end_checked && pb.end_matches && pb.mismatch_tick == 0);
     TEST_CHECK(t, memcmp(&out, &s, sizeof(PlayerState)) == 0);
 
@@ -684,17 +688,113 @@ static void test_replay_exact(TestContext* t) {
     memcpy(at, g_trec.checks, g_trec.h.check_count * sizeof(vec3));
     char why[160];
     TEST_CHECK(t, replay_load(&g_tplay, g_tbuf, size, why, sizeof(why)));
-    TEST_CHECK(t, replay_run(&g_tplay, &g_tw, &out, &pb));
+    TEST_CHECK(t, replay_run(&g_tplay, &g_tw, nullptr, &out, &pb));
     TEST_CHECK(t, !replay_load(&g_tplay, g_tbuf, size - 1, why, sizeof(why)));
 
     // A changed command must be detected as a divergence.
     g_tplay.cmds[1000].move_side = -g_tplay.cmds[1000].move_side;
     g_tplay.cmds[1000].yaw += 0.5f;
-    TEST_CHECK(t, !replay_run(&g_tplay, &g_tw, &out, &pb));
+    TEST_CHECK(t, !replay_run(&g_tplay, &g_tw, nullptr, &out, &pb));
     TEST_CHECK(t, pb.mismatch_tick > 1000 && pb.mismatch_tick <= 1008 + REPLAY_CHECK_EVERY);
 }
 
+// --- gravity (M2) ------------------------------------------------------------------------------
+
+static void test_gravity_fields(TestContext* t) {
+    static GravityWorld gw;
+    gravity_clear(&gw);
+    gravity_add(&gw, GRAV_POINT, V3(0, 0, 0), 10, 20, 0)->blend = 2;
+    GravitySample s = gravity_sample(&gw, V3(5, 0, 0));
+    TEST_CHECK(t, !s.in_void && s.field == 0);
+    TEST_NEAR(t, s.g.x, -20.0, 1e-4);
+    TEST_CHECK(t, gravity_sample(&gw, V3(11, 0, 0)).in_void);
+    // Equal priority blends by depth; higher priority wins outright.
+    gravity_add(&gw, GRAV_POINT, V3(16, 0, 0), 10, 20, 0)->blend = 2;
+    s = gravity_sample(&gw, V3(8, 0, 0));
+    TEST_NEAR(t, s.g.x, 0.0, 1e-3);  // halfway: equal and opposite
+    GravityField* d = gravity_add(&gw, GRAV_DIRECTIONAL, V3(8, 0, 0), 0, 30, 5);
+    d->half = V3(1, 1, 1);
+    s = gravity_sample(&gw, V3(8, 0, 0));
+    TEST_NEAR(t, s.g.y, -30.0, 1e-4);
+    TEST_CHECK(t, s.field == 2);
+
+    gravity_clear(&gw);
+    gravity_add(&gw, GRAV_INV_SPHERE, V3(0, 0, 0), 10, 20, 0);
+    TEST_NEAR(t, gravity_sample(&gw, V3(0, 5, 0)).g.y, 20.0, 1e-4);  // pulled outward
+    gravity_clear(&gw);
+    GravityField* f = gravity_add(&gw, GRAV_ROUNDED_BOX, V3(0, 0, 0), 5, 20, 0);
+    f->half = V3(2, 2, 2);
+    s = gravity_sample(&gw, V3(3, 3, 0));  // past an edge: pulled diagonally toward it
+    TEST_NEAR(t, s.g.x, s.g.y, 1e-4);
+    TEST_CHECK(t, s.g.x < -10.0f && absf(s.g.z) < 1e-4f);
+    gravity_clear(&gw);
+    f = gravity_add(&gw, GRAV_LINE, V3(0, 0, 0), 5, 20, 0);
+    f->length = 10;
+    s = gravity_sample(&gw, V3(0, 7, 3));
+    TEST_NEAR(t, s.g.z, -20.0, 1e-4);
+    TEST_NEAR(t, s.g.y, 0.0, 1e-4);
+    gravity_clear(&gw);
+    f = gravity_add(&gw, GRAV_RING, V3(0, 0, 0), 4, 20, 0);
+    f->length = 10;
+    s = gravity_sample(&gw, V3(12, 0, 0));
+    TEST_NEAR(t, s.g.x, -20.0, 1e-4);
+}
+
+// Walking straight on a round planet follows a great circle, stays grounded and comes back.
+static void test_planet_walk(TestContext* t) {
+    MoveTuning m = test_tuning();
+    planet_map_build(&g_tmap, &g_tw);
+    const GravityWorld* gw = &g_tmap.gravity;
+    vec3 a = V3(0, -8, -34);
+    f32 R = 10.0f;
+    PlayerState s = {};
+    player_spawn(&s, a + V3(0, R + 0.02f, 0), 0, &m);
+    PlayerCmd c = cmd_none(0);
+    for (u32 i = 0; i < 300; ++i) player_tick(&s, &c, &m, &g_tw, gw, TICK, nullptr);
+    TEST_CHECK(t, (s.flags & PF_GROUNDED) != 0);
+    vec3 start = s.pos;
+    c.move_fwd = 1;
+    u32 air = 0;
+    f32 worst = 0;
+    f32 loop_s = TAU32 * R / m.run_wish_speed;
+    u32 n = (u32)(loop_s / TICK) + 100;  // + the time to reach full speed, roughly
+    f32 closest = 1e9f;
+    for (u32 i = 0; i < n; ++i) {
+        player_tick(&s, &c, &m, &g_tw, gw, TICK, nullptr);
+        if (!(s.flags & PF_GROUNDED)) air += 1;
+        worst = maxf(worst, absf(length(s.pos - a) - R));
+        if (i > n / 2) closest = minf(closest, length(s.pos - start));
+    }
+    TEST_CHECK(t, air < 20);
+    TEST_CHECK(t, worst < 0.05f);
+    TEST_CHECK(t, closest < 1.0f);  // came back around
+    TEST_CHECK(t, dot(s.body_up, s.up) > 0.999f);
+    TEST_CHECK(t, !penetrating(&s, &m, &g_tw));
+}
+
+// From the start platform, run and jump off the far edge: planet A's gravity catches you.
+static void test_planet_transfer(TestContext* t) {
+    MoveTuning m = test_tuning();
+    planet_map_build(&g_tmap, &g_tw);
+    SimWorld world = {&g_tw, &g_tmap.gravity, g_tmap.spawn_pos, g_tmap.spawn_yaw};
+    PlayerState s = {};
+    player_spawn(&s, g_tmap.spawn_pos, 0, &m);
+    PlayerCmd c = cmd_none(0);
+    c.move_fwd = 1;
+    bool landed_on_a = false;
+    for (u32 i = 0; i < 6000 && !landed_on_a; ++i) {
+        c.pressed = (i == 700) ? BTN_JUMP : 0;
+        sim_step(&s, &c, &m, &world, TICK, nullptr);
+        if ((s.flags & PF_GROUNDED) && absf(length(s.pos - V3(0, -8, -34)) - 10.0f) < 0.05f) landed_on_a = true;
+    }
+    TEST_CHECK(t, landed_on_a);
+    TEST_CHECK(t, s.respawns == 0);
+}
+
 static const TestCase g_game_tests[] = {
+    {"grav.fields", test_gravity_fields},
+    {"grav.planet_walk", test_planet_walk},
+    {"grav.planet_transfer", test_planet_transfer},
     {"coll.closest_point_triangle", test_closest_point_triangle},
     {"coll.segment_triangle", test_segment_triangle},
     {"coll.sweep_basic", test_sweep_basic},

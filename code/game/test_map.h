@@ -17,6 +17,7 @@ enum MapKind : u32 {
 };
 
 struct MapBox {
+    u32 mesh;    // MESH_CUBE (half = half extents) or MESH_SPHERE (half.x = radius)
     vec3 center, half;
     quat rot;
     vec4 color;  // linear RGB; a = checker strength in the shader
@@ -26,14 +27,26 @@ struct MapBox {
 
 #define MAP_MAX_BOXES 240
 
+enum MapId : u32 {
+    MAP_FLAT = 0,     // M1: flat ground, one uniform gravity
+    MAP_PLANETS,      // M2: planetoids with gravity fields
+    MAP_COUNT,
+};
+
 struct TestMap {
     u32 count;
     MapBox boxes[MAP_MAX_BOXES];
     vec3 spawn_pos;
     f32 spawn_yaw;
+    bool has_gravity;      // false: uniform default gravity along -Y
+    GravityWorld gravity;
 };
 
 // Fills the map and the collision world.
 void test_map_build(TestMap* map, CollWorld* world);
+// The M2 planetoid map: a start platform, two round planets, a cube planet and a pillar.
+void planet_map_build(TestMap* map, CollWorld* world);
+void map_build(u32 id, TestMap* map, CollWorld* world);
+const char* map_name(u32 id);
 // The draw colour of a box under the current tuning (steps and ramps show their pass/fail).
 vec4 test_map_color(const MapBox* b, const MoveTuning* m);
