@@ -25,7 +25,7 @@
 #endif
 
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 7u
+#define GAME_STATE_LAYOUT 8u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {
@@ -214,11 +214,39 @@ static void init_state(GameState* s) {
     s->layout_version = GAME_STATE_LAYOUT;
     set_fallback_tuning(s);
     s->tick_dt = 0.001f;
-    s->map_id = MAP_PLANETS;  // M2 is what is being reviewed; M switches back to the flat map
+    s->map_id = MAP_ORBIT;  // M4: start in the Blender level; M cycles flat -> planets -> orbit
+}
+
+// Loads a baked level (.pak from bake.exe) into the map, the collision world and a GPU mesh.
+static GameMemory* g_memory;
+static bool load_level(GameState* s, const char* path) {
+    u64 cap = 0;
+    u8* buf = scratch_area(g_memory, &cap);
+    u64 size = g_engine->read_asset ? g_engine->read_asset(path, buf, cap) : 0;
+    if (!size) {
+        LOGW("level %s: not found under assets\\ (run build.bat to bake assets_src\\levels)", path);
+        return false;
+    }
+    char why[160];
+    if (!level_build(buf, size, &s->map, &s->world, why, sizeof(why))) {
+        LOGW("level %s: %s", path, why);
+        return false;
+    }
+    u32 vbytes = 0, ibytes = 0;
+    const PakVertex* verts = (const PakVertex*)pak_find(buf, size, PAK_LEVEL_VERTICES, &vbytes);
+    const u32* idx = (const u32*)pak_find(buf, size, PAK_LEVEL_INDICES, &ibytes);
+    s->map.level_mesh = g_engine->create_mesh ? g_engine->create_mesh(path, (const f32*)verts, vbytes / sizeof(PakVertex), idx, ibytes / 4)
+                                              : MESH_INVALID;
+    if (s->map.level_mesh == MESH_INVALID) LOGW("level %s: the render mesh could not be created", path);
+    return true;
 }
 
 static void build_world(GameState* s) {
-    map_build(s->map_id, &s->map, &s->world);
+    if (s->map_id == MAP_ORBIT && !load_level(s, "levels/orbit.pak")) {
+        LOGW("falling back to the planetoid map");
+        s->map_id = MAP_PLANETS;
+    }
+    if (s->map_id != MAP_ORBIT) map_build(s->map_id, &s->map, &s->world);
     s->sim.coll = &s->world;
     s->sim.grav = s->map.has_gravity ? &s->map.gravity : nullptr;
     s->sim.kin = s->map.kin.count ? &s->map.kin : nullptr;
@@ -232,6 +260,7 @@ static void on_load(GameMemory* memory, const EngineApi* engine) {
     g_engine = engine;
     log_set_sink(game_log_sink);
     core_set_assert_handler(game_assert_handler);
+    g_memory = memory;
     GameState* s = get_state(memory);
     bool fresh = s->layout_version != GAME_STATE_LAYOUT;
     if (fresh) {
@@ -801,6 +830,15 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
     out->exposure = sc.exposure;
 
     out->mesh_count = 0;
+    for (u32 i = 0; s->map.level_mesh != MESH_INVALID && i < s->map.submesh_count && out->mesh_count < RENDER_MAX_MESHES; ++i) {
+        const PakSubmesh* sm = &s->map.submeshes[i];
+        DrawMesh* d = &out->meshes[out->mesh_count++];
+        d->mesh = s->map.level_mesh;
+        d->first_index = sm->first_index;
+        d->index_count = sm->index_count;
+        d->model = mat4_identity();
+        d->color = V4(sm->color[0], sm->color[1], sm->color[2], sm->color[3] * sc.checker);
+    }
     for (u32 i = 0; i < s->map.count && out->mesh_count < RENDER_MAX_MESHES; ++i) {
         const MapBox* b = &s->map.boxes[i];
         DrawMesh* d = &out->meshes[out->mesh_count++];

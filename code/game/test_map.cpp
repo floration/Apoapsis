@@ -3,6 +3,7 @@
 #include "game/test_map.h"
 
 #include <cmath>
+#include <cstdio>
 
 #include "core/mesh_gen.h"
 #include "game/game_api.h"
@@ -40,6 +41,10 @@ void test_map_build(TestMap* m, CollWorld* w) {
     m->has_gravity = false;
     gravity_clear(&m->gravity);
     m->kin.count = 0;
+    m->level_mesh = MESH_INVALID;
+    m->submesh_count = 0;
+    m->level_mesh = MESH_INVALID;
+    m->submesh_count = 0;
     m->spawn_pos = V3(0, 0.02f, 0);
     m->spawn_yaw = 0;
     const quat I = quat_identity();
@@ -219,6 +224,8 @@ void planet_map_build(TestMap* m, CollWorld* w) {
     GravityWorld* g = &m->gravity;
     gravity_clear(g);
     m->kin.count = 0;
+    m->level_mesh = MESH_INVALID;
+    m->submesh_count = 0;
     m->spawn_pos = V3(0, 0.02f, 0);
     m->spawn_yaw = 0;
     const quat I = quat_identity();
@@ -343,4 +350,54 @@ void map_build(u32 id, TestMap* map, CollWorld* world) {
     else test_map_build(map, world);
 }
 
-const char* map_name(u32 id) { return id == MAP_PLANETS ? "planetoids (M2)" : "flat test map (M1)"; }
+const char* map_name(u32 id) {
+    return id == MAP_PLANETS ? "planetoids (M2)" : id == MAP_ORBIT ? "orbit (Blender level, M4)" : "flat test map (M1)";
+}
+
+bool level_build(const u8* pak, u64 size, TestMap* m, CollWorld* w, char* why, u32 why_cap) {
+    u32 vbytes = 0, ibytes = 0, sbytes = 0, gbytes = 0, spbytes = 0;
+    const PakVertex* verts = (const PakVertex*)pak_find(pak, size, PAK_LEVEL_VERTICES, &vbytes);
+    const u32* idx = (const u32*)pak_find(pak, size, PAK_LEVEL_INDICES, &ibytes);
+    const PakSubmesh* subs = (const PakSubmesh*)pak_find(pak, size, PAK_LEVEL_SUBMESHES, &sbytes);
+    const PakGravity* grav = (const PakGravity*)pak_find(pak, size, PAK_LEVEL_GRAVITY, &gbytes);
+    const PakSpawn* spawn = (const PakSpawn*)pak_find(pak, size, PAK_LEVEL_SPAWN, &spbytes);
+    if (!verts || !idx || !subs) {
+        snprintf(why, why_cap, "not a level .pak (or an older format)");
+        return false;
+    }
+    u32 vcount = vbytes / sizeof(PakVertex), icount = ibytes / 4, scount = sbytes / sizeof(PakSubmesh);
+    m->count = 0;
+    m->kin.count = 0;
+    m->spawn_pos = spawn && spbytes >= sizeof(PakSpawn) ? V3(spawn->pos[0], spawn->pos[1], spawn->pos[2]) : V3(0, 1, 0);
+    m->spawn_yaw = spawn && spbytes >= sizeof(PakSpawn) ? spawn->yaw : 0.0f;
+    m->submesh_count = 0;
+    coll_clear(w);
+    for (u32 s = 0; s < scount; ++s) {
+        const PakSubmesh* sm = &subs[s];
+        if ((u64)sm->first_index + sm->index_count > icount) continue;
+        if (m->submesh_count < ARRAY_COUNT(m->submeshes)) m->submeshes[m->submesh_count++] = *sm;
+        if (!sm->collide) continue;
+        for (u32 i = 0; i + 2 < sm->index_count; i += 3) {
+            u32 a = idx[sm->first_index + i], b = idx[sm->first_index + i + 1], c = idx[sm->first_index + i + 2];
+            if (a >= vcount || b >= vcount || c >= vcount) continue;
+            coll_add_tri(w, V3(verts[a].pos[0], verts[a].pos[1], verts[a].pos[2]), V3(verts[b].pos[0], verts[b].pos[1], verts[b].pos[2]),
+                         V3(verts[c].pos[0], verts[c].pos[1], verts[c].pos[2]));
+        }
+    }
+    gravity_clear(&m->gravity);
+    for (u32 i = 0; grav && i < gbytes / sizeof(PakGravity); ++i) {
+        const PakGravity* g = &grav[i];
+        GravityField* f = gravity_add(&m->gravity, g->shape, V3(g->center[0], g->center[1], g->center[2]), g->radius, g->strength, g->priority);
+        if (!f) break;
+        f->rot = quat_normalize({g->rot[0], g->rot[1], g->rot[2], g->rot[3]});
+        f->half = V3(g->half[0], g->half[1], g->half[2]);
+        f->length = g->length;
+        f->blend = g->blend;
+    }
+    m->has_gravity = m->gravity.count > 0;
+    if (w->dropped) {
+        snprintf(why, why_cap, "%u collision triangles did not fit", w->dropped);
+        return false;
+    }
+    return true;
+}

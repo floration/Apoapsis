@@ -29,6 +29,8 @@ struct MeshGpu {
     GpuBuffer vertices;
     GpuBuffer indices;
     u32 index_count;
+    VkIndexType index_type;  // 0 (VK_INDEX_TYPE_UINT16) for the built-in meshes
+    char key[48];            // dynamic meshes: the name given to create_mesh
 };
 
 struct Renderer {
@@ -98,6 +100,7 @@ struct Renderer {
     u32 shader_reloads;
 
     MeshGpu meshes[MESH_COUNT];
+    MeshGpu dyn_meshes[MESH_DYNAMIC_MAX];  // EngineApi::create_mesh (levels)
     GpuImage font_image;
     u32 line_capacity;
     u32 text_capacity;
@@ -113,6 +116,8 @@ void renderer_shutdown(Renderer* r);
 bool renderer_upload_font(Renderer* r, const FontAtlas* font);
 void renderer_set_frames_in_flight(Renderer* r, u32 count);
 void renderer_mark_resized(Renderer* r);
+u32 renderer_create_mesh(Renderer* r, const char* key, const f32* vertices, u32 vertex_count, const u32* indices,
+                         u32 index_count);
 // Recompiled SPIR-V on disk is picked up here (pipelines rebuilt; old ones kept on failure).
 void renderer_check_shader_reload(Renderer* r);
 
