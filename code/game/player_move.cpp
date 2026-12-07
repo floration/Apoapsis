@@ -1,0 +1,454 @@
+// Player movement (T-011) on top of swept capsule collision (T-010). See player_move.h.
+//
+// One tick, in order:
+//   1. Gather nearby triangles once (broadphase for every sweep this tick); push out of any
+//      overlap left by floating-point error.
+//   2. Read buttons: a jump press fills the jump buffer; crouch / uncrouch (in the air crouching
+//      pulls the feet up, which is the crouch-jump); a crouch press at speed starts a slide.
+//   3. On the ground: jump if one is buffered (skipping friction: that is the bunny hop),
+//      otherwise friction then accelerate along the ground. Sliding uses slide friction, steers
+//      like air-strafing and gains speed down slopes.
+//      In the air: coyote-time jump, then air-accelerate (wish speed capped for the add limit
+//      only, as in Quake, which is what makes air-strafing gain speed).
+//   4. Gravity (half before, half after the move, exact for constant gravity) and the
+//      collide-and-slide move, with a step-up attempt when a grounded move is blocked.
+//   5. Ground check swept along -up, with ground snapping while walking.
+
+#include "game/player_move.h"
+
+#include <cmath>
+
+static inline vec3 vmin3(vec3 a, vec3 b) { return V3(minf(a.x, b.x), minf(a.y, b.y), minf(a.z, b.z)); }
+static inline vec3 vmax3(vec3 a, vec3 b) { return V3(maxf(a.x, b.x), maxf(a.y, b.y), maxf(a.z, b.z)); }
+
+vec3 gravity_at(vec3 p, const MoveTuning* m) {
+    (void)p;
+    return V3(0, -m->default_gravity, 0);
+}
+
+Capsule player_capsule(const PlayerState* s, f32 radius) {
+    f32 h = maxf(s->height, 2.0f * radius);
+    Capsule c;
+    c.p0 = s->pos + s->up * radius;
+    c.p1 = s->pos + s->up * (h - radius);
+    c.r = radius;
+    return c;
+}
+
+vec3 player_eye(const PlayerState* s) { return s->pos + s->up * s->eye; }
+
+f32 player_tangent_speed(const PlayerState* s) { return length(reject_from(s->vel, s->up)); }
+
+void player_spawn(PlayerState* s, vec3 pos, f32 yaw, const MoveTuning* m) {
+    u32 respawns = s->respawns, jumps = s->jumps, ticks = s->ticks;
+    *s = {};
+    s->pos = pos;
+    s->up = normalize_or(-gravity_at(pos, m), V3(0, 1, 0));
+    s->ground_normal = s->up;
+    s->yaw = yaw;
+    s->height = m->capsule_height;
+    s->eye = m->capsule_height - m->eye_below_top;
+    s->respawns = respawns;
+    s->jumps = jumps;
+    s->ticks = ticks;
+}
+
+// ---------------------------------------------------------------------------------------------
+
+struct MoveCtx {
+    const CollWorld* w;
+    const u32* cand;
+    u32 n;
+    f32 r, skin, walk_cos, overbounce;
+    vec3 up;
+    PlayerDebug* dbg;
+};
+
+static Capsule capsule_at(const MoveCtx* c, vec3 pos, f32 height) {
+    f32 h = maxf(height, 2.0f * c->r);
+    return {pos + c->up * c->r, pos + c->up * (h - c->r), c->r};
+}
+
+static SweepHit sweep(const MoveCtx* c, vec3 pos, f32 height, vec3 d) {
+    return coll_sweep_capsule(c->w, c->cand, c->n, capsule_at(c, pos, height), d);
+}
+
+// Moves to the contact and keeps `skin` of clearance from the surface. The clearance is taken
+// by backing off along the motion where possible, so a snap straight down onto a slope does not
+// also nudge the player sideways (which would make them creep downhill); only what cannot be
+// backed off (grazing hits, tiny moves) is pushed out along the normal.
+static vec3 move_to_hit(vec3 pos, vec3 d, const SweepHit& h, f32 skin) {
+    if (!h.hit) return pos + d;
+    vec3 p = pos + d * h.t;
+    f32 len = length(d);
+    if (len > 1e-9f) {
+        vec3 dir = d / len;
+        f32 into = -dot(dir, h.normal);
+        if (into > 0.05f) {
+            f32 back = minf(skin / into, len * h.t);
+            p -= dir * back;
+            skin -= back * into;
+        }
+    }
+    if (skin > 0.0f) p += h.normal * skin;
+    return p;
+}
+
+static bool overlaps(const MoveCtx* c, vec3 pos, f32 height) {
+    vec3 push;
+    f32 depth;
+    return coll_capsule_overlap(c->w, c->cand, c->n, capsule_at(c, pos, height), 1e-4f, &push, &depth);
+}
+
+static void note_contact(const MoveCtx* c, const SweepHit& h) {
+    PlayerDebug* d = c->dbg;
+    if (!d || d->contact_count >= PLAYER_DEBUG_CONTACTS) return;
+    d->contact_pos[d->contact_count] = h.point;
+    d->contact_normal[d->contact_count] = h.normal;
+    d->contact_count += 1;
+}
+
+// Quake ClipVelocity: remove the part of v going into the plane, with a small overbounce.
+static vec3 clip_velocity(vec3 v, vec3 n, f32 overbounce) {
+    f32 backoff = dot(v, n);
+    backoff = backoff < 0.0f ? backoff * overbounce : backoff / overbounce;
+    return v - n * backoff;
+}
+
+// Collide-and-slide (Quake 3 PM_SlideMove): up to 4 sweeps, clipping velocity against every
+// plane touched this move and following the crease when two planes pinch it.
+// `ground` (optional) is the plane we stand on; `flatten_walls` makes unwalkable surfaces act
+// as vertical walls so walking into a steep slope never lifts the player.
+static bool slide_move(const MoveCtx* c, vec3* pos, vec3* vel, f32 height, f32 dt, const vec3* ground,
+                       bool flatten_walls) {
+    const f32 INTO = 1e-4f;
+    vec3 planes[8];
+    u32 np = 0;
+    if (ground) planes[np++] = *ground;
+    vec3 primal = *vel;
+    f32 time_left = dt;
+    bool blocked = false;
+    for (u32 bump = 0; bump < 4; ++bump) {
+        vec3 d = *vel * time_left;
+        if (length_sq(d) < 1e-16f) break;
+        SweepHit h = sweep(c, *pos, height, d);
+        *pos = move_to_hit(*pos, d, h, c->skin);
+        if (!h.hit) break;
+        blocked = true;
+        note_contact(c, h);
+        time_left -= time_left * h.t;
+
+        vec3 n = h.normal;
+        if (flatten_walls && dot(n, c->up) < c->walk_cos) {
+            vec3 flat = reject_from(n, c->up);
+            if (length_sq(flat) > 1e-6f) n = normalize_or_zero(flat);
+        }
+        if (np >= ARRAY_COUNT(planes)) {
+            *vel = V3(0, 0, 0);
+            break;
+        }
+        bool duplicate = false;
+        for (u32 i = 0; i < np; ++i)
+            if (dot(n, planes[i]) > 0.999f) duplicate = true;
+        if (!duplicate) planes[np++] = n;
+
+        // Find a plane we are moving into, clip against it, and make sure the result does not
+        // go into any other plane; two planes pinching the velocity leave only their crease.
+        for (u32 i = 0; i < np; ++i) {
+            if (dot(*vel, planes[i]) >= INTO) continue;
+            vec3 clip = clip_velocity(*vel, planes[i], c->overbounce);
+            bool stop = false;
+            for (u32 j = 0; j < np && !stop; ++j) {
+                if (j == i || dot(clip, planes[j]) >= INTO) continue;
+                clip = clip_velocity(clip, planes[j], c->overbounce);
+                if (dot(clip, planes[i]) >= 0.0f) continue;
+                vec3 dir = normalize_or_zero(cross(planes[i], planes[j]));
+                clip = dir * dot(dir, *vel);
+                for (u32 k = 0; k < np; ++k) {
+                    if (k == i || k == j || dot(clip, planes[k]) >= INTO) continue;
+                    stop = true;  // three planes: wedged in a corner
+                    break;
+                }
+            }
+            *vel = stop ? V3(0, 0, 0) : clip;
+            break;
+        }
+        // Moving back against the original direction means we are bouncing in a sloped corner.
+        if (dot(*vel, primal) <= 0.0f) {
+            *vel = V3(0, 0, 0);
+            break;
+        }
+    }
+    return blocked;
+}
+
+// Grounded move with step-up. Slide first; if that lost most of the intended progress (a wall,
+// or the side of a step), probe for a step: rise by step_height, look one capsule radius ahead
+// and drop back down. If that lands on walkable ground above us, lift the capsule straight up
+// by the step and slide again from there. Only the lift is instant; the eye eases up, so stairs
+// glide instead of popping. (At 1000 Hz one tick moves millimetres, far less than a rounded
+// capsule needs to get over an edge, which is why the probe looks a radius ahead instead of
+// retrying the tick's own motion as Source does.)
+static void step_slide_move(const MoveCtx* c, PlayerState* s, const MoveTuning* m, f32 dt, bool grounded) {
+    vec3 start_pos = s->pos, start_vel = s->vel;
+    vec3 ground = s->ground_normal;
+    bool blocked = slide_move(c, &s->pos, &s->vel, s->height, dt, grounded ? &ground : nullptr, grounded);
+    if (!grounded || !blocked || m->step_height <= 0.0f) return;
+
+    vec3 want = reject_from(start_vel, c->up) * dt;
+    f32 want_len = length(want);
+    if (want_len < 1e-9f) return;
+    f32 got = dot(reject_from(s->pos - start_pos, c->up), want / want_len);
+    if (got > 0.5f * want_len) return;  // the slide kept most of its progress (a ramp, a glancing wall)
+
+    vec3 up_d = c->up * m->step_height;
+    SweepHit hu = sweep(c, start_pos, s->height, up_d);
+    if (hu.start_solid) return;
+    vec3 p = move_to_hit(start_pos, up_d, hu, c->skin);
+    f32 raised = dot(p - start_pos, c->up);
+    if (raised <= 2.0f * c->skin) return;
+    vec3 fwd_d = want / want_len * (want_len + c->r);
+    SweepHit hf = sweep(c, p, s->height, fwd_d);
+    p = move_to_hit(p, fwd_d, hf, c->skin);
+    vec3 down_d = -c->up * (raised + 2.0f * c->skin);
+    SweepHit hd = sweep(c, p, s->height, down_d);
+    if (!hd.hit || hd.start_solid || dot(hd.normal, c->up) < c->walk_cos) return;
+    p = move_to_hit(p, down_d, hd, c->skin);
+    f32 gain = dot(p - start_pos, c->up);
+    if (gain <= 2.0f * c->skin || gain > raised + c->skin) return;
+    if (dot(hd.point - start_pos, c->up) > m->step_height + c->skin) return;  // landed on an edge above step height
+
+    // Lift and slide again with the tick's velocity.
+    s->pos = start_pos + c->up * gain;
+    s->vel = start_vel;
+    s->eye -= gain;  // the view stays put and eases up (see the end of player_tick)
+    vec3 flat_ground = c->up;
+    slide_move(c, &s->pos, &s->vel, s->height, dt, &flat_ground, true);
+    if (c->dbg) c->dbg->stepped = true;
+}
+
+static void accelerate(vec3* vel, vec3 wish_dir, f32 wish_speed, f32 cap, f32 accel, f32 dt) {
+    f32 current = dot(*vel, wish_dir);
+    f32 add = cap - current;
+    if (add <= 0.0f) return;
+    f32 amount = accel * wish_speed * dt;
+    if (amount > add) amount = add;
+    *vel += wish_dir * amount;
+}
+
+static void apply_friction(vec3* vel, f32 friction, f32 stop_speed, f32 dt) {
+    f32 speed = length(*vel);
+    if (speed < 1e-6f) {
+        *vel = V3(0, 0, 0);
+        return;
+    }
+    f32 drop = maxf(speed, stop_speed) * friction * dt;
+    f32 new_speed = maxf(speed - drop, 0.0f);
+    *vel = *vel * (new_speed / speed);
+}
+
+static void do_jump(PlayerState* s, const MoveTuning* m, PlayerDebug* dbg) {
+    f32 v_up = dot(s->vel, s->up);
+    // Keep upward speed from running up a ramp, drop any downward part, add the jump.
+    s->vel += s->up * (m->jump_velocity - minf(v_up, 0.0f));
+    s->flags &= ~(PF_GROUNDED | PF_SLIDING);
+    s->flags |= PF_JUMPED;
+    s->jump_buffer = 0.0f;
+    s->jumps += 1;
+    if (dbg) dbg->jumped = true;
+}
+
+static bool try_uncrouch(const MoveCtx* c, PlayerState* s, f32 stand_h, bool grounded) {
+    f32 dh = stand_h - s->height;
+    if (dh <= 0.0f) {
+        s->height = stand_h;
+        return true;
+    }
+    if (!grounded) {
+        // In the air, put the feet back down first (the reverse of the crouch-jump tuck).
+        vec3 p = s->pos - c->up * dh;
+        if (!overlaps(c, p, stand_h)) {
+            s->pos = p;
+            s->height = stand_h;
+            s->eye += dh;
+            return true;
+        }
+    }
+    if (overlaps(c, s->pos, stand_h)) return false;
+    s->height = stand_h;
+    return true;
+}
+
+void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const CollWorld* w, f32 dt,
+                 PlayerDebug* dbg) {
+    if (dbg) *dbg = {};
+    s->ticks += 1;
+    vec3 g = gravity_at(s->pos, m);
+    s->up = normalize_or(-g, V3(0, 1, 0));
+    vec3 up = s->up;
+    f32 r = m->capsule_radius;
+    f32 stand_h = maxf(m->capsule_height, 2.0f * r);
+    f32 crouch_h = clampf(m->capsule_crouch_height, 2.0f * r, stand_h);
+    if (s->height <= 0.0f) s->height = stand_h;
+
+    // 1. Broadphase for the whole tick: everything this tick's moves could reach.
+    u32 cand[COLL_MAX_CANDIDATES];
+    f32 reach = length(s->vel) * dt + length(g) * dt * dt + m->step_height + m->ground_snap_distance + 0.25f;
+    vec3 a = s->pos, b = s->pos + up * stand_h;
+    vec3 ext = V3(r + reach, r + reach, r + reach);
+    vec3 lo = vmin3(a, b) - ext, hi = vmax3(a, b) + ext;
+    // Room for an in-air uncrouch that extends the feet downward.
+    lo = vmin3(lo, a - up * (stand_h - crouch_h) - ext);
+    MoveCtx c;
+    c.w = w;
+    c.cand = cand;
+    c.n = coll_gather(w, lo, hi, cand, COLL_MAX_CANDIDATES);
+    c.r = r;
+    c.skin = m->collision_skin;
+    c.walk_cos = std::cos(deg_to_rad(m->walkable_slope_deg));
+    c.overbounce = m->overbounce;
+    c.up = up;
+    c.dbg = dbg;
+    if (dbg) dbg->candidates = c.n;
+
+    for (u32 i = 0; i < 4; ++i) {
+        vec3 push;
+        f32 depth;
+        if (!coll_capsule_overlap(w, cand, c.n, capsule_at(&c, s->pos, s->height), 1e-4f, &push, &depth)) break;
+        s->pos += push * (depth + c.skin);
+        if (dbg) dbg->depenetrated = true;
+    }
+
+    // 2. Buttons.
+    s->yaw = cmd->yaw;
+    s->pitch = cmd->pitch;
+    bool grounded = (s->flags & PF_GROUNDED) != 0;
+    if (cmd->pressed & BTN_JUMP) s->jump_buffer = m->jump_buffer_s;
+    if (m->auto_hop > 0.5f && (cmd->buttons & BTN_JUMP)) s->jump_buffer = maxf(s->jump_buffer, dt);
+
+    bool want_crouch = (cmd->buttons & BTN_CROUCH) != 0;
+    if (want_crouch && !(s->flags & PF_CROUCHED)) {
+        f32 dh = s->height - crouch_h;
+        if (!grounded) {
+            s->pos += up * dh;  // tuck the feet up; the head stays where it is
+            s->eye -= dh;
+        }
+        s->height = crouch_h;
+        s->flags |= PF_CROUCHED;
+        if (grounded && player_tangent_speed(s) >= m->slide_entry_speed) s->flags |= PF_SLIDING;
+    } else if (!want_crouch && (s->flags & PF_CROUCHED)) {
+        if (try_uncrouch(&c, s, stand_h, grounded)) s->flags &= ~(PF_CROUCHED | PF_SLIDING);
+    }
+    bool crouched = (s->flags & PF_CROUCHED) != 0;
+
+    // Wish direction in the tangent plane, from yaw.
+    quat basis = quat_from_to(V3(0, 1, 0), up);
+    quat yaw_q = basis * quat_axis_angle(V3(0, 1, 0), s->yaw);
+    vec3 fwd = quat_rotate(yaw_q, V3(0, 0, -1));
+    vec3 right = quat_rotate(yaw_q, V3(1, 0, 0));
+    vec3 wish = fwd * cmd->move_fwd + right * cmd->move_side;
+    f32 wish_len = length(wish);
+    vec3 wish_dir = wish_len > 1e-6f ? wish / wish_len : V3(0, 0, 0);
+    f32 wish_amount = minf(wish_len, 1.0f);
+    f32 wish_speed = (crouched ? m->crouch_wish_speed : m->run_wish_speed) * wish_amount;
+
+    // 3. Ground or air movement.
+    bool airborne = !grounded;
+    if (grounded) {
+        if (s->jump_buffer > 0.0f) {
+            do_jump(s, m, dbg);  // no friction on this tick: the bunny hop
+            airborne = true;
+        } else {
+            vec3 n = s->ground_normal;
+            vec3 ground_dir = normalize_or_zero(reject_from(wish_dir, n));
+            if (s->flags & PF_SLIDING) {
+                apply_friction(&s->vel, m->slide_friction, m->stop_speed, dt);
+                accelerate(&s->vel, ground_dir, wish_speed, minf(wish_speed, m->air_wish_speed_cap), m->slide_accel, dt);
+                s->vel += reject_from(g, n) * dt;  // slopes speed a slide up (or down)
+            } else {
+                apply_friction(&s->vel, m->ground_friction, m->stop_speed, dt);
+                accelerate(&s->vel, ground_dir, wish_speed, wish_speed, m->ground_accel, dt);
+            }
+            s->vel = reject_from(s->vel, n);
+        }
+    } else {
+        if (s->jump_buffer > 0.0f && !(s->flags & PF_JUMPED) && s->air_time <= m->coyote_time_s) do_jump(s, m, dbg);
+    }
+    if (airborne) accelerate(&s->vel, wish_dir, wish_speed, minf(wish_speed, m->air_wish_speed_cap), m->air_accel, dt);
+
+    // 4. Gravity and the move.
+    if (airborne) s->vel += g * (0.5f * dt);
+    step_slide_move(&c, s, m, dt, !airborne);
+    if (airborne) s->vel += g * (0.5f * dt);
+
+    // 5. Ground check, swept along -up. While walking it reaches ground_snap_distance down so
+    //    stairs and slopes keep you on the ground. The sweep always reaches at least a radius
+    //    down, to find a "perch": an edge at foot level under the capsule's footprint. A round
+    //    capsule bottom cannot rest on an edge until its centre passes it, so without this it
+    //    would drop off every stair edge and ledge lip; with it the feet act like a flat disc,
+    //    as in Quake's box player.
+    bool can_snap = !airborne;
+    f32 probe = 2.0f * c.skin + (can_snap ? m->ground_snap_distance : 0.0f);
+    f32 reach_down = maxf(probe, r + 2.0f * c.skin);
+    vec3 down = -up * reach_down;
+    SweepHit h = sweep(&c, s->pos, s->height, down);
+    bool on_ground = false;
+    vec3 before = s->pos;
+    if (h.hit && dot(s->vel, up) <= 0.25f) {
+        if (dot(h.normal, up) >= c.walk_cos) {
+            if (reach_down * h.t <= probe && dot(s->vel, h.normal) <= 0.25f) {
+                s->pos = move_to_hit(s->pos, down, h, c.skin);
+                s->ground_normal = h.normal;
+                on_ground = true;
+            }
+        } else {
+            vec3 rel = h.point - s->pos;
+            f32 dh = dot(rel, up);
+            if (length(reject_from(rel, up)) <= r && dh <= c.skin && dh >= -probe) {
+                s->pos += up * (dh + c.skin);
+                s->ground_normal = up;
+                on_ground = true;
+            }
+        }
+    }
+    if (on_ground) {
+        f32 drop = dot(before - s->pos, up);
+        if (drop > 3.0f * c.skin && !airborne) {
+            s->eye += drop;  // stepping down: the view eases down after the feet
+            if (dbg) dbg->snapped = true;
+        }
+        if (!grounded) {
+            if (dbg) {
+                dbg->landed = true;
+                dbg->land_speed = player_tangent_speed(s);
+            }
+            if (crouched && player_tangent_speed(s) >= m->slide_entry_speed) s->flags |= PF_SLIDING;
+        }
+        if (dot(s->vel, s->ground_normal) < 0.0f) s->vel = reject_from(s->vel, s->ground_normal);
+        s->flags |= PF_GROUNDED;
+        s->flags &= ~PF_JUMPED;
+        s->air_time = 0.0f;
+    } else {
+        s->flags &= ~(PF_GROUNDED | PF_SLIDING);
+        s->air_time += dt;
+    }    if ((s->flags & PF_SLIDING) && player_tangent_speed(s) < m->slide_exit_speed) s->flags &= ~PF_SLIDING;
+    if (s->jump_buffer > 0.0f) s->jump_buffer = maxf(s->jump_buffer - dt, 0.0f);
+
+    // Eye height eases toward the capsule's eye level (instant in the air, where it never jumps).
+    f32 target = s->height - m->eye_below_top;
+    f32 step = m->crouch_view_speed * dt;
+    if (s->eye < target) s->eye = minf(s->eye + step, target);
+    else if (s->eye > target) s->eye = maxf(s->eye - step, target);
+}
+
+void sim_step(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const SimWorld* world, f32 dt,
+              PlayerDebug* dbg) {
+    player_tick(s, cmd, m, world->coll, dt, dbg);
+    bool bad = !std::isfinite(s->pos.x) || !std::isfinite(s->pos.y) || !std::isfinite(s->pos.z) ||
+               !std::isfinite(s->vel.x) || !std::isfinite(s->vel.y) || !std::isfinite(s->vel.z);
+    if (bad || (cmd->pressed & BTN_RESPAWN) || dot(s->pos, s->up) < m->void_height) {
+        s->respawns += 1;
+        player_spawn(s, world->spawn_pos, world->spawn_yaw, m);  // the view resets to the spawn yaw
+        if (dbg) dbg->respawned = true;
+    }
+}

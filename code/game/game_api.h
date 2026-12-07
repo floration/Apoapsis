@@ -10,7 +10,7 @@
 #include "core/core_math.h"
 #include "core/core_types.h"
 
-#define GAME_API_VERSION 2u
+#define GAME_API_VERSION 3u
 
 // ---------------------------------------------------------------------------------------------
 // Input, sampled once per fixed tick.
@@ -70,7 +70,7 @@ enum MeshId : u32 {
 struct DrawMesh {
     u32 mesh;
     mat4 model;
-    vec4 color;  // linear RGB, a unused for now
+    vec4 color;  // linear RGB; a = strength of the world-space checker pattern (0 = plain)
 };
 
 #define RENDER_MAX_MESHES 256
@@ -125,6 +125,12 @@ struct EngineApi {
     void (*draw_grid)(vec3 center, f32 half_size, f32 step, vec4 color);
     // Screen-space text at pixel position (x, y) from the top-left. Supports '\n'.
     void (*draw_text)(f32 x, f32 y, vec4 color, const char* text);
+
+    // Files under <root>\replays\ (`name` is a plain file name, no folders). write_file writes
+    // the parts back to back, atomically (temp file + rename). read_file returns the number of
+    // bytes read into dst, or 0 if the file is missing or larger than `capacity`.
+    bool (*write_file)(const char* name, const void* const* parts, const u64* sizes, u32 part_count);
+    u64 (*read_file)(const char* name, void* dst, u64 capacity);
 };
 
 // ---------------------------------------------------------------------------------------------

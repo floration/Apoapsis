@@ -26,6 +26,7 @@
 #include "core/core_tests.cpp"
 #include "platform/platform_tests.cpp"
 #include "render/render_tests.cpp"
+#include "game/game_tests.cpp"
 
 #include "platform/fixed_clock.h"
 
@@ -218,6 +219,7 @@ static const TestGroup g_test_groups[] = {
     {g_core_tests, ARRAY_COUNT(g_core_tests)},
     {g_platform_tests, ARRAY_COUNT(g_platform_tests)},
     {g_render_tests, ARRAY_COUNT(g_render_tests)},
+    {g_game_tests, ARRAY_COUNT(g_game_tests)},
 };
 
 struct TestRun {
@@ -276,6 +278,68 @@ static void api_draw_box(vec3 p, vec3 h, quat q, vec4 c) { dd_box(&g_dd, p, h, q
 static void api_draw_grid(vec3 p, f32 h, f32 s, vec4 c) { dd_grid(&g_dd, p, h, s, c); }
 static void api_draw_text(f32 x, f32 y, vec4 c, const char* t) { dd_text(&g_dd, x, y, c, t); }
 static void api_log(LogLevel level, const char* message) { log_write(level, "%s", message); }
+
+// Replay files live in <root>\replays\. Names are plain file names from game.dll.
+static wchar_t g_replay_dir[MAX_PATH];
+
+static bool replay_path(const char* name, wchar_t* out) {
+    if (!name || !name[0] || strlen(name) > 64) return false;
+    for (const char* c = name; *c; ++c)
+        if (*c == '\\' || *c == '/' || *c == ':' || (c[0] == '.' && c[1] == '.')) return false;
+    wsprintfW(out, L"%s\\%S", g_replay_dir, name);
+    return true;
+}
+
+static bool api_write_file(const char* name, const void* const* parts, const u64* sizes, u32 count) {
+    wchar_t path[MAX_PATH], tmp[MAX_PATH];
+    if (!replay_path(name, path)) return false;
+    CreateDirectoryW(g_replay_dir, nullptr);
+    wsprintfW(tmp, L"%s.tmp", path);
+    HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        LOGW("could not create %ls (error %lu)", tmp, GetLastError());
+        return false;
+    }
+    bool ok = true;
+    for (u32 i = 0; i < count && ok; ++i) {
+        const u8* p = (const u8*)parts[i];
+        u64 left = sizes[i];
+        while (left && ok) {
+            DWORD chunk = left > 0x40000000ull ? 0x40000000u : (DWORD)left, written = 0;
+            ok = WriteFile(h, p, chunk, &written, nullptr) && written == chunk;
+            p += chunk;
+            left -= chunk;
+        }
+    }
+    CloseHandle(h);
+    if (ok) ok = MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
+    if (!ok) {
+        LOGW("could not write %ls (error %lu)", path, GetLastError());
+        DeleteFileW(tmp);
+    }
+    return ok;
+}
+
+static u64 api_read_file(const char* name, void* dst, u64 capacity) {
+    wchar_t path[MAX_PATH];
+    if (!replay_path(name, path)) return 0;
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER size;
+    u64 total = 0;
+    if (GetFileSizeEx(h, &size) && (u64)size.QuadPart <= capacity) {
+        bool ok = true;
+        while (ok && total < (u64)size.QuadPart) {
+            u64 left = (u64)size.QuadPart - total;
+            DWORD chunk = left > 0x40000000ull ? 0x40000000u : (DWORD)left, got = 0;
+            ok = ReadFile(h, (u8*)dst + total, chunk, &got, nullptr) && got > 0;
+            total += got;
+        }
+        if (!ok) total = 0;
+    }
+    CloseHandle(h);
+    return total;
+}
 
 // ---------------------------------------------------------------------------------------------
 // Paths
@@ -503,6 +567,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     }
 
     window.resized = false;  // the swapchain was just created at the current size
+    // Take focus and the mouse at start so the game is playable without a click (owner request).
+    ShowWindow(window.hwnd, SW_SHOW);
+    SetForegroundWindow(window.hwnd);
+    SetFocus(window.hwnd);
+    win32_set_mouse_capture(&window, true);
     dd_init(&g_dd, &permanent, MAX_LINE_VERTICES, MAX_TEXT_VERTICES);
     FontAtlas font = {};
     u32 font_dpi = window.dpi ? window.dpi : 96;
@@ -523,6 +592,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     engine.draw_box = api_draw_box;
     engine.draw_grid = api_draw_grid;
     engine.draw_text = api_draw_text;
+    engine.write_file = api_write_file;
+    engine.read_file = api_read_file;
+    wsprintfW(g_replay_dir, L"%s\\replays", paths.root);
 
     GameModule game;
     TuningWatch tuning = {};

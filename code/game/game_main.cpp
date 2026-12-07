@@ -1,36 +1,46 @@
 // game.dll unity build. All gameplay lives here and is hot reloaded by the exe (T-009).
 // The state lives in GameMemory, which the exe owns, so it survives a reload.
 //
-// M0 content: a free-fly first-person camera, a spinning lit cube and debug-draw samples.
+// M1: first-person FPS movement on the flat test map (T-010..T-012), with a speedometer, a
+// debug overlay, a noclip fly camera and input replays.
 
 #include "core/core_cfg.cpp"
 #include "core/core_log.cpp"
+#include "game/player_move.cpp"
+#include "game/replay.cpp"
+#include "game/test_map.cpp"
+#include "physics/collision.cpp"
 
 #include <cstring>
 
 #include "core/core_cfg.h"
 #include "game/game_api.h"
 
+#ifndef APO_GIT_HASH
+#define APO_GIT_HASH "unknown"
+#endif
+#ifndef APO_BUILD_CONFIG
+#define APO_BUILD_CONFIG "?"
+#endif
+
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 2u
+#define GAME_STATE_LAYOUT 3u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {
-    KEY_LBUTTON = 0x01,
     KEY_SHIFT = 0x10,
     KEY_CONTROL = 0x11,
     KEY_SPACE = 0x20,
+    KEY_F4 = 0x73,
+    KEY_F7 = 0x76,
+    KEY_F9 = 0x78,
 };
 
-struct DemoTuning {
-    f32 cube_spin_deg_per_s;
-    f32 cube_wobble_deg_per_s;
-    f32 cube_size;
-    f32 cube_height;
-    f32 cube_r, cube_g, cube_b;
+struct SceneTuning {
     f32 sun_yaw_deg, sun_pitch_deg;
     f32 sun_intensity;
     f32 ambient_intensity;
+    f32 checker;  // multiplier on every surface's checker pattern
 };
 
 struct CameraTuning {
@@ -45,18 +55,10 @@ struct CameraTuning {
     f32 pitch_limit_deg;
 };
 
-// Starting values from the handoff spec; not used until T-011 but loaded and hot reloaded now.
-struct MovementTuning {
-    f32 tick_rate_hz;
-    f32 run_wish_speed, crouch_wish_speed;
-    f32 ground_accel, ground_friction, stop_speed;
-    f32 air_accel, air_wish_speed_cap;
-    f32 default_gravity, jump_velocity;
-    f32 jump_buffer_s, coyote_time_s;
-    f32 walkable_slope_deg, step_height;
-    f32 slide_entry_speed, slide_friction;
-    f32 capsule_height, capsule_radius, capsule_crouch_height;
-    f32 body_up_slew_rad_per_s;
+enum GameMode : u32 {
+    MODE_PLAY = 0,
+    MODE_NOCLIP,
+    MODE_REPLAY,
 };
 
 struct GameState {
@@ -64,22 +66,42 @@ struct GameState {
     u32 load_count;
     u64 ticks;
 
-    f32 cube_angle, cube_angle_prev;
-    f32 wobble_angle, wobble_angle_prev;
-
-    vec3 cam_pos, cam_pos_prev;
-    vec3 cam_vel;
-    f32 yaw, yaw_prev;
-    f32 pitch, pitch_prev;
-    f32 pad_yaw_rate, pad_pitch_rate;
-    f32 tick_dt;  // rad/s from the right stick, used to extrapolate the render aim
-
-    DemoTuning demo;
+    SceneTuning scene;
     CameraTuning cam;
-    MovementTuning move;
+    MoveTuning move;
     u32 tuning_events;
     char last_tuning_file[32];
     char last_tuning_status[160];
+
+    TestMap map;
+    CollWorld world;
+    SimWorld sim;
+
+    u32 mode;
+    PlayerState player;
+    PlayerDebug dbg;
+    vec3 eye_prev, eye;
+    f32 look_yaw, look_pitch;
+    f32 pad_yaw_rate, pad_pitch_rate;
+    f32 tick_dt;
+    vec3 fly_vel;
+    bool overlay;
+
+    // Stats for the HUD.
+    f32 max_speed;
+    f32 speed_ref;      // tangential speed 0.1 s ago, for the speedometer colour
+    u32 speed_ref_tick;
+    f32 last_takeoff_speed, last_hop_gain;
+    u32 hop_chain;      // consecutive hops without friction
+    u32 landed_tick;
+
+    // Replays: `rec` always records the current run; `play` is what is being played back.
+    Replay rec;
+    Replay play;
+    ReplayPlayback pb;
+    bool rec_on;
+    char replay_msg[200];
+    u64 replay_msg_tick;
 };
 
 static const EngineApi* g_engine;
@@ -97,23 +119,89 @@ static GameState* get_state(GameMemory* memory) {
     return (GameState*)memory->storage;
 }
 
-// Fallbacks only so the first frame is sane if a tuning file is missing; the real values
-// live in tuning/*.cfg and a warning is logged for any key a file does not set.
+// Scratch space after GameState for loading replay files.
+static u8* scratch_area(GameMemory* memory, u64* size) {
+    u64 offset = align_up_u64(sizeof(GameState), 64);
+    *size = memory->storage_size > offset ? memory->storage_size - offset : 0;
+    return (u8*)memory->storage + offset;
+}
+
+static const char* build_tag() { return APO_GIT_HASH " " APO_BUILD_CONFIG; }
+
+// Fallbacks only so the first frame is sane if a tuning file is missing; the real values live
+// in tuning/*.cfg and a warning is logged for any key a file does not set.
 static void set_fallback_tuning(GameState* s) {
-    s->demo = {45, 20, 1.5f, 1.25f, 0.95f, 0.55f, 0.25f, 35, 50, 1.0f, 0.35f};
+    s->scene = {35, 50, 1.0f, 0.35f, 1.0f};
     s->cam = {100, 0.05f, 2.0f, 0.022f, 8, 3, 12, 180, 89};
+    MoveTuning& m = s->move;
+    m = {};
+    m.tick_rate_hz = 1000;
+    m.run_wish_speed = 8;
+    m.crouch_wish_speed = 3;
+    m.ground_accel = 10;
+    m.ground_friction = 6;
+    m.stop_speed = 2;
+    m.air_accel = 12;
+    m.air_wish_speed_cap = 0.6f;
+    m.default_gravity = 25;
+    m.jump_velocity = 8.5f;
+    m.jump_buffer_s = 0.1f;
+    m.coyote_time_s = 0.08f;
+    m.walkable_slope_deg = 50;
+    m.step_height = 0.4f;
+    m.slide_entry_speed = 9;
+    m.slide_friction = 0.8f;
+    m.capsule_height = 1.8f;
+    m.capsule_radius = 0.35f;
+    m.capsule_crouch_height = 1.0f;
+    m.body_up_slew_rad_per_s = 8;
+    m.slide_exit_speed = 4;
+    m.slide_accel = 6;
+    m.eye_below_top = 0.12f;
+    m.crouch_view_speed = 6;
+    m.ground_snap_distance = 0.4f;
+    m.overbounce = 1.001f;
+    m.collision_skin = 0.001f;
+    m.auto_hop = 0;
+    m.wheel_jump = 1;
+    m.void_height = -50;
+}
+
+static void set_replay_msg(GameState* s, const char* msg) {
+    str_format(s->replay_msg, sizeof(s->replay_msg), "%s", msg);
+    s->replay_msg_tick = s->ticks;
+    LOGI("replay: %s", msg);
+}
+
+static void start_recording(GameState* s) {
+    replay_begin(&s->rec, &s->player, &s->move, s->tick_dt > 0 ? s->tick_dt : 0.001f, s->sim.spawn_pos,
+                 s->sim.spawn_yaw, build_tag());
+    s->rec_on = true;
+}
+
+static void spawn_player(GameState* s) {
+    player_spawn(&s->player, s->sim.spawn_pos, s->sim.spawn_yaw, &s->move);
+    s->look_yaw = s->player.yaw;
+    s->look_pitch = 0;
+    s->eye = s->eye_prev = player_eye(&s->player);
+    s->max_speed = 0;
+    s->hop_chain = 0;
 }
 
 static void init_state(GameState* s) {
     memset(s, 0, sizeof(*s));
     s->layout_version = GAME_STATE_LAYOUT;
     set_fallback_tuning(s);
-    s->cam_pos = s->cam_pos_prev = V3(0, 2.0f, 5.0f);
-    s->pitch = s->pitch_prev = deg_to_rad(-12);
+    s->tick_dt = 0.001f;
 }
 
-static quat camera_rotation(f32 yaw, f32 pitch) {
-    return quat_axis_angle(V3(0, 1, 0), yaw) * quat_axis_angle(V3(1, 0, 0), pitch);
+static void build_world(GameState* s) {
+    test_map_build(&s->map, &s->world);
+    s->sim.coll = &s->world;
+    s->sim.spawn_pos = s->map.spawn_pos;
+    s->sim.spawn_yaw = s->map.spawn_yaw;
+    LOGI("test map: %u boxes, %u collision triangles%s", s->map.count, s->world.count,
+         s->world.dropped ? " (SOME DROPPED: raise COLL_MAX_TRIS)" : "");
 }
 
 static void on_load(GameMemory* memory, const EngineApi* engine) {
@@ -121,13 +209,20 @@ static void on_load(GameMemory* memory, const EngineApi* engine) {
     log_set_sink(game_log_sink);
     core_set_assert_handler(game_assert_handler);
     GameState* s = get_state(memory);
-    if (s->layout_version != GAME_STATE_LAYOUT) {
+    bool fresh = s->layout_version != GAME_STATE_LAYOUT;
+    if (fresh) {
         if (s->layout_version != 0) LOGW("game state layout changed (%u -> %u); resetting state", s->layout_version, GAME_STATE_LAYOUT);
         init_state(s);
     }
     s->load_count += 1;
-    LOGI("game.dll loaded (load #%u, tick %llu, state %u bytes)", s->load_count, (unsigned long long)s->ticks,
-         (u32)sizeof(GameState));
+    // The map is code: rebuild it on every load so map edits hot reload too.
+    build_world(s);
+    if (fresh) {
+        spawn_player(s);
+        start_recording(s);
+    }
+    LOGI("game.dll loaded (load #%u, tick %llu, state %.1f MB)", s->load_count, (unsigned long long)s->ticks,
+         (f64)sizeof(GameState) / (1024.0 * 1024.0));
 }
 
 static void apply_tuning(GameState* s, const char* file, const char* text, u64 len, const CfgBinding* b, u32 n) {
@@ -146,15 +241,12 @@ static void apply_tuning(GameState* s, const char* file, const char* text, u64 l
 
 static void on_tuning(GameMemory* memory, const char* file, const char* text, u64 len) {
     GameState* s = get_state(memory);
-    if (strcmp(file, "demo.cfg") == 0) {
-        DemoTuning* d = &s->demo;
+    if (strcmp(file, "scene.cfg") == 0) {
+        SceneTuning* d = &s->scene;
         const CfgBinding b[] = {
-            {"cube_spin_deg_per_s", &d->cube_spin_deg_per_s}, {"cube_wobble_deg_per_s", &d->cube_wobble_deg_per_s},
-            {"cube_size", &d->cube_size},                     {"cube_height", &d->cube_height},
-            {"cube_r", &d->cube_r},                           {"cube_g", &d->cube_g},
-            {"cube_b", &d->cube_b},                           {"sun_yaw_deg", &d->sun_yaw_deg},
-            {"sun_pitch_deg", &d->sun_pitch_deg},             {"sun_intensity", &d->sun_intensity},
-            {"ambient_intensity", &d->ambient_intensity},
+            {"sun_yaw_deg", &d->sun_yaw_deg},     {"sun_pitch_deg", &d->sun_pitch_deg},
+            {"sun_intensity", &d->sun_intensity}, {"ambient_intensity", &d->ambient_intensity},
+            {"checker", &d->checker},
         };
         apply_tuning(s, file, text, len, b, ARRAY_COUNT(b));
     } else if (strcmp(file, "camera.cfg") == 0) {
@@ -175,7 +267,7 @@ static void on_tuning(GameMemory* memory, const char* file, const char* text, u6
         c->near_z = maxf(c->near_z, 0.001f);
         c->pitch_limit_deg = clampf(c->pitch_limit_deg, 0.0f, 89.9f);
     } else if (strcmp(file, "movement.cfg") == 0) {
-        MovementTuning* m = &s->move;
+        MoveTuning* m = &s->move;
         const CfgBinding b[] = {
             {"tick_rate_hz", &m->tick_rate_hz},
             {"run_wish_speed", &m->run_wish_speed},
@@ -197,45 +289,84 @@ static void on_tuning(GameMemory* memory, const char* file, const char* text, u6
             {"capsule_radius", &m->capsule_radius},
             {"capsule_crouch_height", &m->capsule_crouch_height},
             {"body_up_slew_rad_per_s", &m->body_up_slew_rad_per_s},
+            {"slide_exit_speed", &m->slide_exit_speed},
+            {"slide_accel", &m->slide_accel},
+            {"eye_below_top", &m->eye_below_top},
+            {"crouch_view_speed", &m->crouch_view_speed},
+            {"ground_snap_distance", &m->ground_snap_distance},
+            {"overbounce", &m->overbounce},
+            {"collision_skin", &m->collision_skin},
+            {"auto_hop", &m->auto_hop},
+            {"wheel_jump", &m->wheel_jump},
+            {"void_height", &m->void_height},
         };
         apply_tuning(s, file, text, len, b, ARRAY_COUNT(b));
+        m->capsule_radius = clampf(m->capsule_radius, 0.05f, 2.0f);
+        m->capsule_height = maxf(m->capsule_height, 2.0f * m->capsule_radius);
+        m->collision_skin = clampf(m->collision_skin, 0.0001f, 0.05f);
+        m->overbounce = clampf(m->overbounce, 1.0f, 2.0f);
+        // A recording is only exact with the tuning it started with.
+        if (s->mode == MODE_PLAY) start_recording(s);
     } else {
         LOGW("tuning: no handler for %s", file);
     }
 }
 
-static void tick(GameMemory* memory, const TickInput* in) {
-    GameState* s = get_state(memory);
-    f32 dt = in->dt;
-    s->tick_dt = dt;
-    s->ticks += 1;
+// ---------------------------------------------------------------------------------------------
+// Tick
 
-    s->cube_angle_prev = s->cube_angle;
-    s->wobble_angle_prev = s->wobble_angle;
-    s->cube_angle = std::fmod(s->cube_angle + deg_to_rad(s->demo.cube_spin_deg_per_s) * dt, TAU32);
-    s->wobble_angle = std::fmod(s->wobble_angle + deg_to_rad(s->demo.cube_wobble_deg_per_s) * dt, TAU32);
+static f32 wrap_angle(f32 a) {
+    while (a > PI32) a -= TAU32;
+    while (a <= -PI32) a += TAU32;
+    return a;
+}
 
-    // Free-fly camera: mouse and right stick look, WASD / left stick move.
-    s->cam_pos_prev = s->cam_pos;
-    s->yaw_prev = s->yaw;
-    s->pitch_prev = s->pitch;
+static void update_look(GameState* s, const TickInput* in, f32 dt) {
     const CameraTuning& c = s->cam;
     if (in->mouse_captured) {
         f32 rad_per_count = deg_to_rad(c.mouse_deg_per_count * c.mouse_sensitivity);
-        s->yaw -= in->mouse_dx * rad_per_count;
-        s->pitch -= in->mouse_dy * rad_per_count;
+        s->look_yaw -= in->mouse_dx * rad_per_count;
+        s->look_pitch -= in->mouse_dy * rad_per_count;
     }
     s->pad_yaw_rate = s->pad_pitch_rate = 0.0f;
     if (in->pad.connected) {
         s->pad_yaw_rate = -in->pad.right_stick.x * deg_to_rad(c.pad_look_deg_per_s);
         s->pad_pitch_rate = in->pad.right_stick.y * deg_to_rad(c.pad_look_deg_per_s);
-        s->yaw += s->pad_yaw_rate * dt;
-        s->pitch += s->pad_pitch_rate * dt;
+        s->look_yaw += s->pad_yaw_rate * dt;
+        s->look_pitch += s->pad_pitch_rate * dt;
     }
     f32 limit = deg_to_rad(c.pitch_limit_deg);
-    s->pitch = clampf(s->pitch, -limit, limit);
+    s->look_pitch = clampf(s->look_pitch, -limit, limit);
+    s->look_yaw = wrap_angle(s->look_yaw);
+}
 
-    quat rot = camera_rotation(s->yaw, s->pitch);
+static PlayerCmd build_cmd(GameState* s, const TickInput* in) {
+    PlayerCmd cmd = {};
+    cmd.yaw = s->look_yaw;
+    cmd.pitch = s->look_pitch;
+    f32 fwd = 0, side = 0;
+    if (in->key_down['W']) fwd += 1;
+    if (in->key_down['S']) fwd -= 1;
+    if (in->key_down['D']) side += 1;
+    if (in->key_down['A']) side -= 1;
+    if (in->pad.connected) {
+        fwd += in->pad.left_stick.y;
+        side += in->pad.left_stick.x;
+    }
+    cmd.move_fwd = clampf(fwd, -1, 1);
+    cmd.move_side = clampf(side, -1, 1);
+    if (in->key_down[KEY_SPACE] || (in->pad.buttons & PAD_A)) cmd.buttons |= BTN_JUMP;
+    if (in->key_down[KEY_CONTROL] || in->key_down['C'] || (in->pad.buttons & PAD_B)) cmd.buttons |= BTN_CROUCH;
+    if (in->key_pressed[KEY_SPACE] || (in->pad.pressed & PAD_A)) cmd.pressed |= BTN_JUMP;
+    if (s->move.wheel_jump > 0.5f && in->mouse_wheel != 0.0f && in->mouse_captured) cmd.pressed |= BTN_JUMP;
+    if (in->key_pressed[KEY_CONTROL] || in->key_pressed['C'] || (in->pad.pressed & PAD_B)) cmd.pressed |= BTN_CROUCH;
+    if (in->key_pressed['R'] || (in->pad.pressed & PAD_Y)) cmd.pressed |= BTN_RESPAWN;
+    return cmd;
+}
+
+static void tick_noclip(GameState* s, const TickInput* in, f32 dt) {
+    const CameraTuning& c = s->cam;
+    quat rot = quat_axis_angle(V3(0, 1, 0), s->look_yaw) * quat_axis_angle(V3(1, 0, 0), s->look_pitch);
     vec3 forward = quat_rotate(rot, V3(0, 0, -1));
     vec3 right = quat_rotate(rot, V3(1, 0, 0));
     vec3 wish = V3(0, 0, 0);
@@ -244,7 +375,7 @@ static void tick(GameMemory* memory, const TickInput* in) {
     if (in->key_down['D']) wish += right;
     if (in->key_down['A']) wish -= right;
     if (in->key_down[KEY_SPACE]) wish += V3(0, 1, 0);
-    if (in->key_down[KEY_CONTROL]) wish -= V3(0, 1, 0);
+    if (in->key_down[KEY_CONTROL] || in->key_down['C']) wish -= V3(0, 1, 0);
     if (in->pad.connected) {
         wish += forward * in->pad.left_stick.y + right * in->pad.left_stick.x;
         wish += V3(0, 1, 0) * (in->pad.right_trigger - in->pad.left_trigger);
@@ -252,111 +383,284 @@ static void tick(GameMemory* memory, const TickInput* in) {
     f32 wish_len = length(wish);
     if (wish_len > 1.0f) wish = wish / wish_len;
     bool fast = in->key_down[KEY_SHIFT] || (in->pad.buttons & PAD_LEFT_THUMB);
-    f32 speed = c.fly_speed * (fast ? c.fly_fast_multiplier : 1.0f);
-    vec3 target_vel = wish * speed;
-    // Exponential approach to the target velocity keeps the fly cam smooth.
-    f32 k = 1.0f - std::exp(-c.fly_accel * dt);
-    s->cam_vel = lerp(s->cam_vel, target_vel, k);
-    s->cam_pos += s->cam_vel * dt;
+    vec3 target = wish * (c.fly_speed * (fast ? c.fly_fast_multiplier : 1.0f));
+    s->fly_vel = lerp(s->fly_vel, target, 1.0f - std::exp(-c.fly_accel * dt));
+    s->eye += s->fly_vel * dt;
+}
+
+static void finish_playback(GameState* s, bool stopped_early) {
+    char msg[200];
+    if (stopped_early) {
+        str_format(msg, sizeof(msg), "playback stopped at %.2f of %.2f s%s", s->pb.index * s->play.h.dt,
+                   s->play.h.tick_count * s->play.h.dt, s->pb.mismatch_tick ? " (it had already DIVERGED)" : "");
+    } else if (s->pb.mismatch_tick == 0 && (!s->pb.end_checked || s->pb.end_matches)) {
+        str_format(msg, sizeof(msg), "replay EXACT: %u ticks (%.2f s), every check%s matched bit for bit", s->pb.index,
+                   s->pb.index * s->play.h.dt, s->pb.end_checked ? " and the end state" : "");
+    } else {
+        str_format(msg, sizeof(msg), "replay DIVERGED: first mismatch at tick %u of %u%s", s->pb.mismatch_tick,
+                   s->play.h.tick_count, s->pb.end_checked && !s->pb.end_matches ? ", end state differs" : "");
+    }
+    if (strstr(msg, "DIVERGED")) LOGW("%s", msg);
+    set_replay_msg(s, msg);
+    s->mode = MODE_PLAY;
+    s->look_yaw = s->player.yaw;
+    s->look_pitch = s->player.pitch;
+    start_recording(s);
+}
+
+static void save_replay(GameState* s) {
+    replay_set_end(&s->rec, &s->player);
+    const void* parts[3] = {&s->rec.h, s->rec.cmds, s->rec.checks};
+    u64 sizes[3] = {sizeof(ReplayHeader), (u64)s->rec.h.tick_count * sizeof(PlayerCmd),
+                    (u64)s->rec.h.check_count * sizeof(vec3)};
+    char msg[200];
+    if (g_engine->write_file("last.rep", parts, sizes, 3)) {
+        str_format(msg, sizeof(msg), "saved replays\\last.rep (%.2f s, %u ticks, %.1f KB)",
+                   s->rec.h.tick_count * s->rec.h.dt, s->rec.h.tick_count,
+                   (f64)replay_serialized_size(&s->rec) / 1024.0);
+    } else {
+        str_format(msg, sizeof(msg), "could not write replays\\last.rep");
+    }
+    set_replay_msg(s, msg);
+}
+
+static void begin_playback(GameState* s) {
+    s->pb = {};
+    s->player = s->play.h.start;
+    s->eye = s->eye_prev = player_eye(&s->player);
+    s->mode = MODE_REPLAY;
+    s->rec_on = false;
+    char msg[200];
+    str_format(msg, sizeof(msg), "playing %.2f s (%u ticks, build %s)", s->play.h.tick_count * s->play.h.dt,
+               s->play.h.tick_count, s->play.h.build);
+    set_replay_msg(s, msg);
+    if (strcmp(s->play.h.build, build_tag()) != 0)
+        LOGW("replay was made by build '%s', this is '%s': it may not be exact", s->play.h.build, build_tag());
+}
+
+static void tick(GameMemory* memory, const TickInput* in) {
+    GameState* s = get_state(memory);
+    f32 dt = in->dt;
+    s->ticks += 1;
+    if (dt != s->tick_dt) {
+        s->tick_dt = dt;
+        if (s->mode == MODE_PLAY) start_recording(s);  // a recording has one tick length
+    }
+    s->eye_prev = s->eye;
+
+    // Game hotkeys.
+    if (in->key_pressed[KEY_F4]) s->overlay = !s->overlay;
+    if (in->key_pressed['N'] && s->mode != MODE_REPLAY) {
+        if (s->mode == MODE_NOCLIP) {
+            // Drop the player where the fly camera is.
+            s->player.pos = s->eye - s->player.up * s->player.eye;
+            s->player.vel = s->fly_vel;
+            s->player.flags &= ~(PF_GROUNDED | PF_SLIDING);
+            s->mode = MODE_PLAY;
+            start_recording(s);
+            LOGI("noclip off at %.2f %.2f %.2f", s->player.pos.x, s->player.pos.y, s->player.pos.z);
+        } else {
+            s->mode = MODE_NOCLIP;
+            s->fly_vel = s->player.vel;
+            s->rec_on = false;
+            LOGI("noclip on");
+        }
+    }
+    if (in->key_pressed[KEY_F7] && s->mode == MODE_PLAY && s->rec_on) save_replay(s);
+    if (in->key_pressed[KEY_F9]) {
+        if (s->mode == MODE_REPLAY) {
+            finish_playback(s, true);
+        } else if (in->key_down[KEY_SHIFT]) {
+            u64 cap = 0;
+            u8* buf = scratch_area(memory, &cap);
+            u64 size = g_engine->read_file("last.rep", buf, cap);
+            char why[160];
+            if (!size) {
+                set_replay_msg(s, "no replays\\last.rep to play (F7 saves one)");
+            } else if (!replay_load(&s->play, buf, size, why, sizeof(why))) {
+                char msg[200];
+                str_format(msg, sizeof(msg), "replays\\last.rep unusable: %s", why);
+                set_replay_msg(s, msg);
+            } else {
+                begin_playback(s);
+            }
+        } else if (s->mode == MODE_PLAY && s->rec.h.tick_count > 0) {
+            replay_set_end(&s->rec, &s->player);
+            memcpy(&s->play.h, &s->rec.h, sizeof(ReplayHeader));
+            memcpy(s->play.cmds, s->rec.cmds, (u64)s->rec.h.tick_count * sizeof(PlayerCmd));
+            memcpy(s->play.checks, s->rec.checks, (u64)s->rec.h.check_count * sizeof(vec3));
+            begin_playback(s);
+        }
+    }
+
+    if (s->mode == MODE_REPLAY) {
+        if (!replay_step(&s->play, &s->pb, &s->player, &s->sim, &s->dbg)) {
+            finish_playback(s, false);
+        } else if (s->pb.index >= s->play.h.tick_count) {
+            finish_playback(s, false);
+        }
+    } else if (s->mode == MODE_NOCLIP) {
+        update_look(s, in, dt);
+        tick_noclip(s, in, dt);
+    } else {
+        update_look(s, in, dt);
+        PlayerCmd cmd = build_cmd(s, in);
+        bool was_grounded = (s->player.flags & PF_GROUNDED) != 0;
+        sim_step(&s->player, &cmd, &s->move, &s->sim, dt, &s->dbg);
+        if (s->dbg.respawned) {
+            s->look_yaw = s->player.yaw;
+            s->look_pitch = s->player.pitch;
+            s->max_speed = 0;
+            LOGI("respawn (%s)", (cmd.pressed & BTN_RESPAWN) ? "R" : "fell into the void");
+            start_recording(s);
+        } else if (s->rec_on && !replay_add(&s->rec, &cmd, &s->player)) {
+            LOGI("replay buffer full (%u ticks); recording restarts", REPLAY_MAX_TICKS);
+            start_recording(s);
+        }
+        // Hop stats: a hop is a jump on the tick right after landing (no friction lost). The
+        // gain is the speed difference between consecutive take-offs in a chain of hops.
+        if (s->dbg.landed) s->landed_tick = s->player.ticks;
+        if (s->dbg.jumped) {
+            f32 sp = player_tangent_speed(&s->player);
+            bool hop = was_grounded && s->player.ticks - s->landed_tick <= 1 && s->hop_chain > 0;
+            s->last_hop_gain = hop ? sp - s->last_takeoff_speed : 0.0f;
+            s->hop_chain = hop ? s->hop_chain + 1 : 1;
+            s->last_takeoff_speed = sp;
+        } else if ((s->player.flags & PF_GROUNDED) && s->player.ticks - s->landed_tick > 1) {
+            s->hop_chain = 0;
+        }
+    }
+    if (s->mode != MODE_NOCLIP) s->eye = player_eye(&s->player);
+
+    f32 speed = player_tangent_speed(&s->player);
+    if (speed > s->max_speed) s->max_speed = speed;
+    u32 ref_ticks = (u32)(0.1f / dt + 0.5f);
+    if (s->ticks - s->speed_ref_tick >= ref_ticks) {
+        s->speed_ref = speed;
+        s->speed_ref_tick = (u32)s->ticks;
+    }
 
     // A gameplay snapshot every 5 seconds of simulation, for the session log.
     u64 ticks_per_5s = (u64)(5.0f / dt + 0.5f);
     if (ticks_per_5s && s->ticks % ticks_per_5s == 0) {
-        LOGI("game: tick %llu  cam pos %.2f %.2f %.2f  speed %.2f m/s  yaw %.1f pitch %.1f deg  pad %s",
-             (unsigned long long)s->ticks, s->cam_pos.x, s->cam_pos.y, s->cam_pos.z, length(s->cam_vel),
-             rad_to_deg(s->yaw), rad_to_deg(s->pitch), in->pad.connected ? "connected" : "none");
+        const PlayerState& p = s->player;
+        LOGI("game: tick %llu  %s  pos %.2f %.2f %.2f  speed %.2f m/s (max %.2f)  vy %.2f  %s%s%s  jumps %u  rec %.1f s",
+             (unsigned long long)s->ticks, s->mode == MODE_NOCLIP ? "noclip" : s->mode == MODE_REPLAY ? "replay" : "play",
+             p.pos.x, p.pos.y, p.pos.z, speed, s->max_speed, dot(p.vel, p.up),
+             (p.flags & PF_GROUNDED) ? "ground" : "air", (p.flags & PF_CROUCHED) ? " crouch" : "",
+             (p.flags & PF_SLIDING) ? " slide" : "", p.jumps, s->rec.h.tick_count * s->rec.h.dt);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Frame
+
+static const char* state_name(const PlayerState* p) {
+    if (p->flags & PF_SLIDING) return "SLIDE";
+    bool g = (p->flags & PF_GROUNDED) != 0, c = (p->flags & PF_CROUCHED) != 0;
+    if (g) return c ? "CROUCH" : "GROUND";
+    return c ? "AIR (crouched)" : "AIR";
 }
 
 static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
     GameState* s = get_state(memory);
     const EngineApi* e = g_engine;
     f32 a = in->alpha;
-    const DemoTuning& d = s->demo;
+    const PlayerState& p = s->player;
 
-    // Interpolate between the previous and latest tick states.
-    out->camera_pos = lerp(s->cam_pos_prev, s->cam_pos, a);
-    // Aim: the latest tick's yaw/pitch (not interpolated: that would show it a tick late), with
-    // stick look extrapolated over the part of a tick since then. The engine adds mouse motion
-    // that is newer than the tick right before it records the view.
-    f32 since_tick = a * s->tick_dt;
+    out->camera_pos = lerp(s->eye_prev, s->eye, a);
     f32 limit = deg_to_rad(s->cam.pitch_limit_deg);
-    out->camera_basis = quat_identity();
-    out->camera_yaw = s->yaw + s->pad_yaw_rate * since_tick;
-    out->camera_pitch = clampf(s->pitch + s->pad_pitch_rate * since_tick, -limit, limit);
-    out->look_rad_per_count = deg_to_rad(s->cam.mouse_deg_per_count * s->cam.mouse_sensitivity);
+    out->camera_basis = quat_from_to(V3(0, 1, 0), p.up);
+    if (s->mode == MODE_REPLAY) {
+        out->camera_yaw = p.yaw;
+        out->camera_pitch = p.pitch;
+        out->look_rad_per_count = 0;  // the replay owns the view
+    } else {
+        // The latest tick's aim plus stick look extrapolated since then; the engine adds mouse
+        // motion newer than the tick right before it records the view (late latch).
+        f32 since_tick = a * s->tick_dt;
+        out->camera_yaw = s->look_yaw + s->pad_yaw_rate * since_tick;
+        out->camera_pitch = clampf(s->look_pitch + s->pad_pitch_rate * since_tick, -limit, limit);
+        out->look_rad_per_count = deg_to_rad(s->cam.mouse_deg_per_count * s->cam.mouse_sensitivity);
+    }
     out->pitch_limit_rad = limit;
-    out->camera_rot = camera_rotation(out->camera_yaw, out->camera_pitch);
+    out->camera_rot = out->camera_basis * quat_axis_angle(V3(0, 1, 0), out->camera_yaw) *
+                      quat_axis_angle(V3(1, 0, 0), out->camera_pitch);
     out->fov_x_deg = s->cam.fov_deg;
     out->near_z = s->cam.near_z;
-    f32 sy = deg_to_rad(d.sun_yaw_deg), sp = deg_to_rad(d.sun_pitch_deg);
+    const SceneTuning& sc = s->scene;
+    f32 sy = deg_to_rad(sc.sun_yaw_deg), sp = deg_to_rad(sc.sun_pitch_deg);
     out->sun_dir = V3(std::cos(sp) * std::sin(sy), std::sin(sp), std::cos(sp) * std::cos(sy));
-    out->sun_color = V3(1.0f, 0.95f, 0.85f) * d.sun_intensity;
-    out->ambient_color = V3(0.35f, 0.42f, 0.6f) * d.ambient_intensity;
+    out->sun_color = V3(1.0f, 0.95f, 0.85f) * sc.sun_intensity;
+    out->ambient_color = V3(0.35f, 0.42f, 0.6f) * sc.ambient_intensity;
     out->clear_color = V3(0.015f, 0.018f, 0.035f);
 
-    // Unwrap angles across the 2*pi wrap before interpolating.
-    f32 spin_prev = s->cube_angle_prev, spin = s->cube_angle;
-    if (spin < spin_prev) spin += TAU32;
-    f32 wob_prev = s->wobble_angle_prev, wob = s->wobble_angle;
-    if (wob < wob_prev) wob += TAU32;
-    f32 spin_a = lerpf(spin_prev, spin, a);
-    f32 wob_a = lerpf(wob_prev, wob, a);
-    quat cube_rot = quat_axis_angle(V3(0, 1, 0), spin_a) * quat_axis_angle(V3(1, 0, 0), 0.4f * std::sin(wob_a));
-    vec3 cube_pos = V3(0, d.cube_height, 0);
     out->mesh_count = 0;
-    DrawMesh* cube = &out->meshes[out->mesh_count++];
-    cube->mesh = MESH_CUBE;
-    cube->model = mat4_trs(cube_pos, cube_rot, V3(d.cube_size, d.cube_size, d.cube_size));
-    cube->color = V4(d.cube_r, d.cube_g, d.cube_b, 1);
-
-    // Debug draw samples (T-008): grid, axes, a wire box around the cube, a sphere "planetoid"
-    // with gravity arrows, and a capsule the size of the player.
-    e->draw_grid(V3(0, 0, 0), 10.0f, 1.0f, V4(0.4f, 0.45f, 0.55f, 0.35f));
-    e->draw_arrow(V3(0, 0.01f, 0), V3(1.5f, 0.01f, 0), V4(1, 0.2f, 0.2f, 1));
-    e->draw_arrow(V3(0, 0.01f, 0), V3(0, 1.5f, 0), V4(0.2f, 1, 0.2f, 1));
-    e->draw_arrow(V3(0, 0.01f, 0), V3(0, 0.01f, 1.5f), V4(0.3f, 0.5f, 1, 1));
-    f32 half = d.cube_size * 0.5f + 0.05f;
-    e->draw_box(cube_pos, V3(half, half, half), cube_rot, V4(1, 0.85f, 0.3f, 0.6f));
-
-    vec3 planet = V3(4.0f, 1.5f, -1.0f);
-    f32 planet_r = 1.0f;
-    e->draw_sphere(planet, planet_r, V4(0.3f, 0.9f, 1.0f, 0.9f));
-    for (u32 i = 0; i < 8; ++i) {
-        f32 ang = (f32)i * (TAU32 / 8.0f) + spin_a * 0.25f;
-        vec3 dir = V3(std::cos(ang), 0.35f * std::sin(ang * 2.0f), std::sin(ang));
-        dir = normalize_or_zero(dir);
-        e->draw_arrow(planet + dir * (planet_r + 0.9f), planet + dir * (planet_r + 0.15f), V4(0.3f, 0.9f, 1.0f, 0.7f));
+    for (u32 i = 0; i < s->map.count && out->mesh_count < RENDER_MAX_MESHES; ++i) {
+        const MapBox* b = &s->map.boxes[i];
+        DrawMesh* d = &out->meshes[out->mesh_count++];
+        d->mesh = MESH_CUBE;
+        d->model = mat4_trs(b->center, b->rot, b->half * 2.0f);
+        vec4 c = test_map_color(b, &s->move);
+        c.w *= sc.checker;
+        d->color = c;
     }
 
-    f32 cap_r = s->move.capsule_radius > 0 ? s->move.capsule_radius : 0.35f;
-    f32 cap_h = s->move.capsule_height > 0 ? s->move.capsule_height : 1.8f;
-    vec3 cap_base = V3(-3.5f, 0, 0.5f);
-    e->draw_capsule(cap_base + V3(0, cap_r, 0), cap_base + V3(0, cap_h - cap_r, 0), cap_r, V4(1, 0.5f, 0.9f, 0.9f));
-    e->draw_arrow(cap_base + V3(0, cap_h * 0.5f, 0), cap_base + V3(1.2f, cap_h * 0.5f, 0), V4(1, 1, 0.3f, 0.9f));
+    // Debug overlay: contacts and normals of the last tick, ground normal, velocity.
+    if (s->overlay) {
+        for (u32 i = 0; i < s->dbg.contact_count; ++i) {
+            e->draw_sphere(s->dbg.contact_pos[i], 0.03f, V4(1, 0.3f, 0.3f, 1));
+            e->draw_arrow(s->dbg.contact_pos[i], s->dbg.contact_pos[i] + s->dbg.contact_normal[i] * 0.5f,
+                          V4(1, 0.3f, 0.3f, 1));
+        }
+        vec3 feet = p.pos;
+        if (p.flags & PF_GROUNDED) e->draw_arrow(feet, feet + p.ground_normal * 0.6f, V4(0.3f, 1, 0.4f, 1));
+        e->draw_arrow(feet + p.up * 0.05f, feet + p.up * 0.05f + p.vel * 0.2f, V4(1, 0.9f, 0.2f, 1));
+        e->draw_capsule(feet + p.up * s->move.capsule_radius, feet + p.up * (p.height - s->move.capsule_radius),
+                        s->move.capsule_radius, V4(1, 0.5f, 0.9f, 0.5f));
+    }
+
+    // Crosshair and speedometer.
+    f32 lh = in->text_line_height;
+    f32 cw = lh * 0.55f;
+    f32 cx = in->screen_width * 0.5f, cy = in->screen_height * 0.5f;
+    if (in->mouse_captured || s->mode == MODE_REPLAY) e->draw_text(cx - cw * 0.5f, cy - lh * 0.5f, V4(1, 1, 1, 0.85f), "+");
+    f32 speed = player_tangent_speed(&p);
+    char text[1024];
+    str_format(text, sizeof(text), "%6.2f m/s", speed);
+    vec4 sc_col = speed > s->speed_ref + 0.02f ? V4(0.45f, 1.0f, 0.5f, 1) : speed < s->speed_ref - 0.02f ? V4(1, 0.55f, 0.45f, 1) : V4(1, 1, 1, 1);
+    e->draw_text(cx - cw * 5.0f, cy + lh * 3.0f, sc_col, text);
+    str_format(text, sizeof(text), "%s  hop %+.2f  chain %u", state_name(&p), s->last_hop_gain, s->hop_chain);
+    e->draw_text(cx - cw * (f32)strlen(text) * 0.5f, cy + lh * 4.2f, V4(0.8f, 0.85f, 0.95f, 0.9f), text);
 
     // HUD text below the engine's lines.
-    char text[1024];
-    f32 x = 12.0f * (in->text_line_height / 16.0f);
-    f32 y = in->hud_top + in->text_line_height * 0.5f;
-    f32 speed = length(s->cam_vel);
+    f32 x = 12.0f * (lh / 16.0f);
+    f32 y = in->hud_top + lh * 0.5f;
+    const char* mode = s->mode == MODE_NOCLIP ? "NOCLIP (N to drop in)" : s->mode == MODE_REPLAY ? "REPLAY (F9 stops)" : "play";
+    char rec[160];
+    if (s->mode == MODE_REPLAY)
+        str_format(rec, sizeof(rec), "replay %.2f / %.2f s%s", s->pb.index * s->play.h.dt,
+                   s->play.h.tick_count * s->play.h.dt, s->pb.mismatch_tick ? "  DIVERGED" : "  matching");
+    else
+        str_format(rec, sizeof(rec), "recording %.1f s", s->rec_on ? s->rec.h.tick_count * s->rec.h.dt : 0.0f);
     str_format(text, sizeof(text),
-               "game.dll  load #%u (hot reloads %u)  tick %llu  state %u B\n"
-               "camera  pos %.2f %.2f %.2f  speed %.2f m/s  fov %.0f\n"
-               "cube  spin %.0f deg/s  angle %.0f deg\n"
-               "tuning  %u events, last %s: %s\n"
-               "movement.cfg  run %.1f m/s  gravity %.1f m/s^2  jump %.1f m/s  air cap %.2f m/s",
-               s->load_count, in->reload_count, (unsigned long long)s->ticks, (u32)sizeof(GameState),
-               out->camera_pos.x, out->camera_pos.y, out->camera_pos.z, speed, s->cam.fov_deg,
-               d.cube_spin_deg_per_s, rad_to_deg(spin_a > TAU32 ? spin_a - TAU32 : spin_a), s->tuning_events,
-               s->last_tuning_file[0] ? s->last_tuning_file : "-", s->last_tuning_status, s->move.run_wish_speed,
-               s->move.default_gravity, s->move.jump_velocity, s->move.air_wish_speed_cap);
+               "M1 movement  %s  |  %s  |  speed %.2f m/s  max %.2f  vertical %+.2f  |  jumps %u  respawns %u\n"
+               "pos %.2f %.2f %.2f  |  %s  |  game.dll load #%u  state %.1f MB  |  tuning %u events, last %s: %s\n"
+               "WASD move  Space/wheel jump  Ctrl/C crouch (slide at speed)  R respawn  N noclip  F4 overlay  "
+               "F7 save replay  F9 instant replay  Shift+F9 play saved",
+               mode, state_name(&p), speed, s->max_speed, dot(p.vel, p.up), p.jumps, p.respawns, p.pos.x, p.pos.y,
+               p.pos.z, rec, s->load_count, (f64)sizeof(GameState) / (1024.0 * 1024.0), s->tuning_events,
+               s->last_tuning_file[0] ? s->last_tuning_file : "-", s->last_tuning_status);
     e->draw_text(x, y, V4(0.85f, 0.9f, 1.0f, 1), text);
+    if (s->replay_msg[0] && (s->ticks - s->replay_msg_tick) * s->tick_dt < 8.0f) {
+        bool bad = strstr(s->replay_msg, "DIVERGED") || strstr(s->replay_msg, "could not") || strstr(s->replay_msg, "unusable");
+        e->draw_text(x, y + lh * 3.2f, bad ? V4(1, 0.4f, 0.35f, 1) : V4(0.45f, 1.0f, 0.5f, 1), s->replay_msg);
+    }
 
-    if (!in->mouse_captured) {
+    if (!in->mouse_captured && s->mode != MODE_REPLAY) {
         const char* hint = "Click the window to capture the mouse";
-        f32 w = (f32)strlen(hint) * in->text_line_height * 0.55f;
-        e->draw_text((in->screen_width - w) * 0.5f, in->screen_height * 0.5f + 40.0f, V4(1, 1, 1, 0.8f), hint);
+        f32 w = (f32)strlen(hint) * cw;
+        e->draw_text((in->screen_width - w) * 0.5f, cy + 40.0f, V4(1, 1, 1, 0.8f), hint);
     }
 }
 
