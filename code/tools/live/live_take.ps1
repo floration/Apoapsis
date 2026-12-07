@@ -4,7 +4,7 @@
 # images, appends notes to live\notes.md, deletes the batch folder and applies level edits with
 # live_edit.ps1.
 #
-#   powershell -File code\tools\live\live_take.ps1 [-Count 10] [-WaitSeconds 90]
+#   powershell -ExecutionPolicy Bypass -File code\tools\live\live_take.ps1 [-Count 10] [-WaitSeconds 90]
 #
 # Exit code 0 = batch ready, 2 = timed out (the game is probably closed: live\player.txt is gone).
 
