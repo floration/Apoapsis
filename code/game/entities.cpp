@@ -2,6 +2,8 @@
 
 #include "game/entities.h"
 
+void bosses_reset(BossWorld* bw, const Entity* defs, u32 count);  // game/bosses.cpp
+
 #include <cstring>
 
 #include "game/player_move.h"
@@ -24,6 +26,7 @@ void gameplay_reset(GameplayState* g, const Entity* defs, u32 count, vec3 spawn_
         if (defs[i].type == ENT_SHARD) g->shards_total += 1;
         if (defs[i].type == ENT_CORE) g->cores_total += 1;
     }
+    bosses_reset(&g->bosses, defs, count);
 }
 
 // Distance from a point to the player's capsule axis.

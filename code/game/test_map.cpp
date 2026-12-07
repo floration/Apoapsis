@@ -393,7 +393,7 @@ void map_build(u32 id, TestMap* map, CollWorld* world) {
 }
 
 const char* map_name(u32 id) {
-    return id == MAP_PLANETS ? "planetoids (M2)" : id == MAP_ORBIT ? "orbit (Blender level, M4)" : id == MAP_GARDEN ? "garden (World 1)" : "flat test map (M1)";
+    return id == MAP_PLANETS ? "planetoids (M2)" : id == MAP_ORBIT ? "orbit (Blender level, M4)" : id == MAP_GARDEN ? "garden (World 1)" : id == MAP_BOSSES ? "boss arenas (keys 1-6)" : "flat test map (M1)";
 }
 
 bool level_build(const u8* pak, u64 size, TestMap* m, CollWorld* w, char* why, u32 why_cap) {

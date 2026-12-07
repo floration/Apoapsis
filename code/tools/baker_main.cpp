@@ -337,6 +337,16 @@ static void bake_empty(const JsonValue* node, const mat4& world, Level* lv) {
             e->dir[0] = up.x, e->dir[1] = up.y, e->dir[2] = up.z;
             e->radius = (f32)json_number(json_get(ex, "apo_radius"), entity_default_radius(type));
             e->value = (f32)json_number(json_get(ex, "apo_speed"), 20);
+            if (type == ENT_BOSS) {
+                const char* kind = json_string(json_get(ex, "apo_boss"), "strider");
+                u32 k = boss_kind_from_name(kind);
+                if (k == BOSS_KIND_COUNT) {
+                    LOGW("%s: unknown apo_boss '%s'", name, kind);
+                    lv->warnings++;
+                    k = 0;
+                }
+                e->value = (f32)k;
+            }
         }
     }
     const char* kind = json_string(json_get(ex, "apo_gravity"), nullptr);

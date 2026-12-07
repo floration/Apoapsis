@@ -8,6 +8,7 @@
 #include "core/core_log.cpp"
 #include "game/entities.cpp"
 #include "game/enemies.cpp"
+#include "game/bosses.cpp"
 #include "game/player_move.cpp"
 #include "game/replay.cpp"
 #include "game/test_map.cpp"
@@ -27,7 +28,7 @@
 #endif
 
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 10u
+#define GAME_STATE_LAYOUT 11u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {
@@ -265,10 +266,14 @@ static bool load_level(GameState* s, const char* path) {
 
 // Maps that come from Blender (baked .pak files); null for the built-in test maps.
 static const char* level_path(u32 map_id) {
-    return map_id == MAP_ORBIT ? "levels/orbit.pak" : map_id == MAP_GARDEN ? "levels/garden.pak" : nullptr;
+    return map_id == MAP_ORBIT ? "levels/orbit.pak" : map_id == MAP_GARDEN ? "levels/garden.pak" : map_id == MAP_BOSSES ? "levels/bosses.pak" : nullptr;
 }
 
 static void build_world(GameState* s) {
+    if (s->map_id == MAP_BOSSES && !load_level(s, level_path(MAP_BOSSES))) {
+        LOGW("falling back to the orbit level");
+        s->map_id = MAP_ORBIT;
+    }
     if (s->map_id == MAP_GARDEN && !load_level(s, level_path(MAP_GARDEN))) {
         LOGW("falling back to the orbit level");
         s->map_id = MAP_ORBIT;
@@ -613,6 +618,31 @@ static void movement_sound_events(GameState* s, f32 dt, f32 vup_before, bool gro
         queue_sound(s, SOUND_PICKUP, head, 0.3f, 0.7f);
     }
     if (ev & EV_STUN) queue_sound(s, SOUND_HURT, head, 0.35f, 1.9f);
+    for (u32 i = 0; i < s->gameplay.bosses.count; ++i) {
+        const BossState* b = &s->gameplay.bosses.bosses[i];
+        u32 be = b->events;
+        if (!be) continue;
+        if (be & BEV_TELL) queue_sound(s, SOUND_CHECKPOINT, b->pos, 0.8f, 0.5f);
+        if (be & BEV_ATTACK) queue_sound(s, SOUND_LAUNCH, b->pos, 0.7f, 0.6f);
+        if (be & BEV_FLIP) {
+            queue_sound(s, SOUND_LAUNCH, head, 0.7f, 0.4f);
+            banner("GRAVITY FLIP!");
+        }
+        if (be & BEV_DEFLECT) queue_sound(s, SOUND_PICKUP, head, 0.5f, 0.6f);
+        if (be & BEV_HIT) queue_sound(s, SOUND_LAND, b->pos, 1.0f, 0.5f);
+        if (be & BEV_PHASE) {
+            char text[64];
+            str_format(text, sizeof(text), "%s: PHASE %u", boss_display_name(b->kind), b->phase);
+            banner(text);
+        }
+        if (be & BEV_DEFEATED) {
+            queue_sound(s, SOUND_CORE, head, 0.8f, 0.8f);
+            char text[64];
+            str_format(text, sizeof(text), "%s DEFEATED", boss_display_name(b->kind));
+            banner(text);
+            LOGI("boss defeated: %s", boss_display_name(b->kind));
+        }
+    }
     if (ev & EV_HURT) {
         queue_sound(s, SOUND_HURT, head, 0.6f, 1.0f);
         banner("OUCH");
@@ -705,6 +735,32 @@ static void tick(GameMemory* memory, const TickInput* in) {
 
     // Game hotkeys.
     if (in->key_pressed[KEY_F4]) s->overlay = !s->overlay;
+    // Boss arenas: keys 1-6 warp to the checkpoint nearest each boss (restarts the recording).
+    if (s->map_id == MAP_BOSSES && s->mode == MODE_PLAY) {
+        for (u32 k = 0; k < 6 && k < s->gameplay.bosses.count; ++k) {
+            if (!in->key_pressed['1' + k]) continue;
+            const BossState* b = &s->gameplay.bosses.bosses[k];
+            i32 best = -1;
+            f32 best_d = 1e30f;
+            for (u32 i = 0; i < MAX_ENTITIES; ++i) {
+                if (!s->gameplay.entities.alive[i] || s->gameplay.entities.items[i].type != ENT_CHECKPOINT) continue;
+                f32 d = length(s->gameplay.entities.items[i].pos - b->home);
+                if (d < best_d) {
+                    best_d = d;
+                    best = (i32)i;
+                }
+            }
+            if (best < 0) break;
+            const Entity* cp = &s->gameplay.entities.items[best];
+            s->gameplay.checkpoint_index = best;
+            s->gameplay.checkpoint_pos = cp->pos + cp->dir * 0.05f;
+            player_spawn(&s->player, s->gameplay.checkpoint_pos, s->player.yaw, &s->move);
+            s->look_pitch = 0;
+            s->eye = s->eye_prev = player_eye(&s->player);
+            start_recording(s);
+            LOGI("warped to the %s arena", boss_display_name(b->kind));
+        }
+    }
     if (in->key_pressed['M'] && s->mode != MODE_REPLAY) {
         s->map_id = (s->map_id + 1) % MAP_COUNT;
         build_world(s);
@@ -883,6 +939,8 @@ static void add_test_sounds(GameState* s, f32 alpha, RenderFrame* out) {
         add_emitter(out, 100 + i, SOUND_HUM, k->pos, k->lin_vel, 0.7f);
     }
 }
+
+#include "game/bosses_draw.cpp"
 
 // Live level editing: when the level's .pak changes on disk (re-exported from Blender and
 // re-baked), reload it in place. The player keeps position and velocity.
@@ -1093,6 +1151,8 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
             }
         }
     }
+    draw_bosses(s, e, out, (f32)((f64)s->ticks * (f64)s->tick_dt));
+
     // Debug overlay: contacts and normals of the last tick, ground normal, velocity.
     if (s->overlay) {
         for (u32 i = 0; i < s->dbg.contact_count; ++i) {
@@ -1139,6 +1199,16 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
         vec4 col = g.health <= 1 ? V4(1, 0.4f, 0.35f, 1) : V4(1, 1, 1, 0.95f);
         if (g.invulnerable > 0.0f && std::fmod(g.invulnerable, 0.2f) < 0.1f) col.w = 0.35f;
         e->draw_text(cx - cw * (f32)strlen(text) * 0.5f, in->screen_height - lh * 3.0f, col, text);
+        i32 bi = boss_active_index(&s->gameplay, s->player.pos);
+        if (bi >= 0) {
+            const BossState* b = &g.bosses.bosses[bi];
+            char bar[16];
+            u32 n = 0;
+            for (u32 q = 0; q < 3; ++q) bar[n++] = q < 4 - b->phase ? '#' : '-';
+            bar[n] = 0;
+            str_format(text, sizeof(text), "%s  [%s]", boss_display_name(b->kind), bar);
+            e->draw_text(cx - cw * (f32)strlen(text) * 0.5f, lh * 1.5f + in->hud_top, V4(1, 0.55f, 0.5f, 1), text);
+        }
         s->banner_time = maxf(s->banner_time - in->frame_dt, 0.0f);
         if (s->banner_time > 0.0f && s->banner[0]) {
             f32 alpha = minf(s->banner_time, 1.0f);
