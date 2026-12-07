@@ -999,6 +999,14 @@ u32 renderer_create_mesh(Renderer* r, const char* key, const f32* vertices, u32 
     }
     m->index_count = index_count;
     m->index_type = VK_INDEX_TYPE_UINT32;
+    vec3 lo = V3(1e30f, 1e30f, 1e30f), hi = V3(-1e30f, -1e30f, -1e30f);
+    for (u32 i = 0; i < vertex_count; ++i) {
+        vec3 p = V3(vertices[i * 6], vertices[i * 6 + 1], vertices[i * 6 + 2]);
+        lo = V3(minf(lo.x, p.x), minf(lo.y, p.y), minf(lo.z, p.z));
+        hi = V3(maxf(hi.x, p.x), maxf(hi.y, p.y), maxf(hi.z, p.z));
+    }
+    m->bound_center = (lo + hi) * 0.5f;
+    m->bound_radius = length(hi - lo) * 0.5f;
     snprintf(m->key, sizeof(m->key), "%s", key);
     LOGI("mesh %s: %u vertices, %u triangles (id %u)", key, vertex_count, index_count / 3, MESH_DYNAMIC_BASE + slot);
     return MESH_DYNAMIC_BASE + slot;
@@ -1263,6 +1271,54 @@ const u8* renderer_take_capture(Renderer* r, u32* width, u32* height, bool* bgr)
     return r->capture_buffer.alloc.mapped;
 }
 
+// Frustum culling (main pass only: off-screen objects still cast shadows). Planes from the
+// view-projection rows: left, right, bottom, top and near (reverse-Z: depth <= 1).
+struct Frustum {
+    vec4 planes[5];
+};
+
+static Frustum frustum_from(const mat4& vp) {
+    auto row = [&](int i) { return V4(vp.m[0 * 4 + i], vp.m[1 * 4 + i], vp.m[2 * 4 + i], vp.m[3 * 4 + i]); };
+    vec4 r0 = row(0), r1 = row(1), r2 = row(2), r3 = row(3);
+    Frustum f;
+    f.planes[0] = r3 + r0;
+    f.planes[1] = r3 - r0;
+    f.planes[2] = r3 + r1;
+    f.planes[3] = r3 - r1;
+    f.planes[4] = r3 - r2;
+    for (u32 i = 0; i < 5; ++i) {
+        f32 len = length(V3(f.planes[i].x, f.planes[i].y, f.planes[i].z));
+        if (len > 1e-9f) f.planes[i] = f.planes[i] * (1.0f / len);
+    }
+    return f;
+}
+
+static bool mesh_visible(const Frustum& f, const MeshGpu* m, u32 id, const mat4& model) {
+    vec3 c = m->bound_center;
+    f32 r = m->bound_radius;
+    if (r <= 0.0f) r = id == MESH_CUBE ? 0.87f : id == MESH_TORUS ? 1.31f : 1.0f;
+    vec3 wc = mat4_transform_point(model, c);
+    f32 sx = length(V3(model.m[0], model.m[1], model.m[2])), sy = length(V3(model.m[4], model.m[5], model.m[6])),
+        sz = length(V3(model.m[8], model.m[9], model.m[10]));
+    f32 wr = r * maxf(sx, maxf(sy, sz));
+    for (u32 i = 0; i < 5; ++i)
+        if (dot(V3(f.planes[i].x, f.planes[i].y, f.planes[i].z), wc) + f.planes[i].w < -wr) return false;
+    return true;
+}
+
+void renderer_set_msaa(Renderer* r, u32 samples) {
+    VkSampleCountFlags counts = r->phys_props.limits.framebufferColorSampleCounts & r->phys_props.limits.framebufferDepthSampleCounts;
+    VkSampleCountFlagBits want = samples >= 4 && (counts & VK_SAMPLE_COUNT_4_BIT)   ? VK_SAMPLE_COUNT_4_BIT
+                                 : samples >= 2 && (counts & VK_SAMPLE_COUNT_2_BIT) ? VK_SAMPLE_COUNT_2_BIT
+                                                                                    : VK_SAMPLE_COUNT_1_BIT;
+    if (want == r->samples) return;
+    vkDeviceWaitIdle(r->device);
+    r->samples = want;
+    build_pipelines(r);
+    r->swapchain_dirty = true;  // the MSAA colour and depth targets are recreated next frame
+    LOGI("MSAA: %ux", (u32)want);
+}
+
 void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw* dd) {
     if (!r->frame_open) return;
     r->frame_open = false;
@@ -1303,7 +1359,8 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
     u.view_proj = proj * mat4_view(frame->camera_pos, frame->camera_rot);
     mat4_inverse(u.view_proj, &u.inv_view_proj);
     u.light_view_proj = shadow_matrix(frame->camera_pos, normalize_or(frame->sun_dir, V3(0, 1, 0)));
-    u.shadow = V4(1.0f / SHADOW_SIZE, 0.0015f, r->shadow_pipeline ? 1.0f : 0.0f, 0.06f);
+    bool shadows = r->shadow_pipeline && !r->shadows_off;
+    u.shadow = V4(1.0f / SHADOW_SIZE, 0.0015f, shadows ? 1.0f : 0.0f, 0.06f);
     u.sky_up = V4(quat_rotate(frame->camera_basis, V3(0, 1, 0)), 0);
     u.camera_pos = V4(frame->camera_pos, 1);
     u.sun_dir = V4(normalize_or(frame->sun_dir, V3(0, 1, 0)), 0);
@@ -1316,7 +1373,7 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
     if (text_count) memcpy(f->text_vertices.alloc.mapped, dd->text, text_count * sizeof(TextVertex));
 
     // Sun shadow map: depth-only pass from the sun, then readable by the mesh shader.
-    if (r->shadow_pipeline) {
+    if (shadows) {
         image_barrier(cmd, r->shadow_map.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                       VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
@@ -1404,10 +1461,18 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
 
     // Meshes
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->mesh_pipeline);
+    Frustum frustum = frustum_from(u.view_proj);
+    r->drawn_last = r->culled_last = 0;
     for (u32 i = 0; i < frame->mesh_count && i < RENDER_MAX_MESHES; ++i) {
         const DrawMesh* d = &frame->meshes[i];
         const MeshGpu* m = resolve_mesh(r, d->mesh);
-        if (m) draw_mesh(cmd, r, m, d);
+        if (!m) continue;
+        if (!mesh_visible(frustum, m, d->mesh, d->model)) {
+            r->culled_last += 1;
+            continue;
+        }
+        r->drawn_last += 1;
+        draw_mesh(cmd, r, m, d);
     }
 
     // Sky behind everything, then atmosphere shells added over planets and sky.
@@ -1443,7 +1508,7 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                   VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                   VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    bool bloom = r->composite_pipeline && r->bloom_count > 0 && frame->bloom_strength > 0.0f;
+    bool bloom = r->composite_pipeline && r->bloom_count > 0 && frame->bloom_strength > 0.0f && !r->bloom_off;
     auto post_pass = [&](GpuImage* target, VkAttachmentLoadOp load, VkPipeline pipeline, const PostPush& push) {
         VkRenderingAttachmentInfo att = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         att.imageView = target->view;
