@@ -53,6 +53,18 @@ static MoveTuning test_tuning() {
     m.snap_full_speed = 8;
     m.snap_zero_speed = 16;
     m.void_time_s = 1.0f;
+    m.spin_duration = 0.35f;
+    m.spin_cooldown = 0.45f;
+    m.spin_boost = 6.0f;
+    m.pound_hang = 0.12f;
+    m.pound_speed = 30.0f;
+    m.pound_bounce = 1.4f;
+    m.wallrun_time = 1.2f;
+    m.wallrun_min_speed = 5.0f;
+    m.wallrun_gravity = 0.15f;
+    m.wall_jump_out = 7.0f;
+    m.wall_jump_up = 8.0f;
+    m.mantle_reach = 0.6f;
     return m;
 }
 
@@ -931,7 +943,80 @@ static void test_gameplay(TestContext* t) {
     sim_step(&s, &idle, &m, &world, TICK, nullptr);
     TEST_CHECK(t, (g.events & EV_LAUNCH) && s.vel.y > 19.0f && !(s.flags & PF_GROUNDED));
 }
+// Techniques: spin boost once per airtime, ground pound slam and bounce, wall-run, wall-jump, mantle.
+static void test_techniques(TestContext* t) {
+    MoveTuning m = test_tuning();
+    world_floor(&g_tw);
+    // Spin in the air: one upward boost, the second spin does not boost again.
+    PlayerState s = {};
+    player_spawn(&s, V3(0, 5, 0), 0, &m);
+    PlayerCmd c = cmd_none();
+    tick_n(&s, c, 200, &m, &g_tw);
+    TEST_CHECK(t, s.vel.y < -1.0f);
+    c.pressed = BTN_SPIN;
+    player_tick(&s, &c, &m, &g_tw, nullptr, TICK, nullptr);
+    TEST_NEAR(t, s.vel.y, m.spin_boost - m.default_gravity * TICK, 0.05);
+    tick_n(&s, cmd_none(), 600, &m, &g_tw);
+    f32 vy = s.vel.y;
+    c.pressed = BTN_SPIN;
+    player_tick(&s, &c, &m, &g_tw, nullptr, TICK, nullptr);
+    TEST_CHECK(t, s.vel.y < vy);  // no second boost
+    // Ground pound: hang, slam, bounce when jump is held.
+    player_spawn(&s, V3(0, 8, 0), 0, &m);
+    tick_n(&s, cmd_none(), 50, &m, &g_tw);
+    c = cmd_none();
+    c.pressed = BTN_POUND;
+    player_tick(&s, &c, &m, &g_tw, nullptr, TICK, nullptr);
+    TEST_CHECK(t, (s.flags & PF_POUND) && length(s.vel) < 1e-3f);
+    tick_n(&s, cmd_none(), 200, &m, &g_tw);
+    TEST_NEAR(t, s.vel.y, -m.pound_speed, 0.01);
+    c = cmd_none();
+    c.buttons = BTN_JUMP;
+    bool bounced = false;
+    for (u32 i = 0; i < 1000 && !bounced; ++i) {
+        PlayerDebug d;
+        player_tick(&s, &c, &m, &g_tw, nullptr, TICK, &d);
+        if (d.pound_landed) bounced = s.vel.y > m.jump_velocity * m.pound_bounce * 0.95f;
+    }
+    TEST_CHECK(t, bounced);
+    // Wall-run along a wall at x = 2 (face toward -x), then wall-jump off it.
+    world_floor(&g_tw);
+    coll_add_box(&g_tw, V3(2.5f, 5, -20), V3(0.5f, 5, 30), quat_identity());
+    player_spawn(&s, V3(2.0f - 0.36f, 2.0f, 0), 0, &m);
+    s.vel = V3(0.5f, 0, -9);
+    c = cmd_none(0);
+    c.move_fwd = 1;
+    f32 y0 = s.pos.y;
+    u32 running = 0;
+    for (u32 i = 0; i < 600; ++i) {
+        player_tick(&s, &c, &m, &g_tw, nullptr, TICK, nullptr);
+        if (s.flags & PF_WALLRUN) running++;
+    }
+    TEST_CHECK(t, running > 500);
+    TEST_CHECK(t, y0 - s.pos.y < 0.5f * m.default_gravity * 0.36f);  // fell much less than free fall
+    c.pressed = BTN_JUMP;
+    PlayerDebug d;
+    player_tick(&s, &c, &m, &g_tw, nullptr, TICK, &d);
+    TEST_CHECK(t, d.wall_jumped && s.vel.x < -6.0f && s.vel.y > 7.0f && s.vel.z < -5.0f);
+    // Mantle: jump at a 2.2 m ledge while holding forward and climb onto it.
+    world_floor(&g_tw);
+    coll_add_box(&g_tw, V3(2.5f, 1.1f, 0), V3(1.5f, 1.1f, 3), quat_identity());  // face at x = 1
+    s = spawn_settled(V3(0.4f, 0.02f, 0), YAW_PLUS_X, &m, &g_tw);
+    c = cmd_none(YAW_PLUS_X);
+    c.move_fwd = 1;
+    c.pressed = BTN_JUMP;
+    bool mantled = false;
+    for (u32 i = 0; i < 1500; ++i) {
+        player_tick(&s, &c, &m, &g_tw, nullptr, TICK, &d);
+        c.pressed = 0;
+        mantled = mantled || d.mantled;
+        if (mantled) c.move_fwd = 0;  // stay on top
+    }
+    TEST_CHECK(t, mantled);
+    TEST_NEAR(t, s.pos.y, 2.2 + m.collision_skin, 0.02);
+}
 static const TestCase g_game_tests[] = {
+    {"move.techniques", test_techniques},
     {"game.gameplay", test_gameplay},
     {"coll.bvh_gather", test_bvh_gather},
     {"grav.rail", test_gravity_rail},
