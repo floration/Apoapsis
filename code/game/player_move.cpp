@@ -523,6 +523,17 @@ void player_tick_world(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m
     else if (s->eye > target) s->eye = maxf(s->eye - step, target);
 }
 
+// Stands a freshly spawned player along the gravity at its position. player_spawn stands it on
+// world +Y; on the side or underside of a planetoid (a checkpoint there) that put the capsule
+// inside the ground before the first tick could turn it.
+void player_orient_to_gravity(PlayerState* s, const MoveTuning* m, const GravityWorld* grav) {
+    GravitySample g = gravity_at(s->pos, m, grav);
+    if (g.in_void) return;
+    vec3 up = normalize_or(-g.g, V3(0, 1, 0));
+    s->frame = quat_normalize(quat_from_to(s->up, up) * s->frame);
+    s->up = s->body_up = s->ground_normal = up;
+}
+
 void sim_step(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const SimWorld* world, f32 dt,
               PlayerDebug* dbg) {
     if (world->kin) kin_update(world->kin, world->coll, (f32)(s->ticks + 1) * dt, dt);
@@ -542,6 +553,7 @@ void sim_step(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const S
         vec3 at = g ? g->checkpoint_pos : world->spawn_pos;
         f32 yaw = g ? g->checkpoint_yaw : world->spawn_yaw;
         player_spawn(s, at, yaw, m);  // the view resets to the checkpoint's yaw
+        player_orient_to_gravity(s, m, world->grav);
         if (down) {
             g->events |= EV_DOWN;
             g->deaths += 1;

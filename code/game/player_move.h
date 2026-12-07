@@ -109,6 +109,8 @@ struct SimWorld {
 void gameplay_step(GameplayState* g, PlayerState* p, const MoveTuning* m, f32 dt);
 
 void player_spawn(PlayerState* s, vec3 pos, f32 yaw, const MoveTuning* m);
+// Turns a just-spawned player to stand along the gravity at its position (no-op in the void).
+void player_orient_to_gravity(PlayerState* s, const MoveTuning* m, const GravityWorld* grav);
 void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const CollWorld* w,
                  const GravityWorld* grav, f32 dt, PlayerDebug* dbg);
 void player_tick_world(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const SimWorld* world, f32 dt,

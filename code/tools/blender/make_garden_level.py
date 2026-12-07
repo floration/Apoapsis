@@ -209,6 +209,30 @@ orient(e, ((Vector(MEADOW) - ring_top).normalized() + UP * 0.3).normalized())
 bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=1.4, depth=0.3, location=ring_top)
 finish(bpy.context.object, "PadVineHomeDisc", pad_mat)
 
+# --- Acorn: a hidden moon past the Orchard ----------------------------------------------------------
+# The shard line down the Orchard's +X face leads round to its underside, where a pad launches
+# to the Acorn, a small moon holding the hidden Core. A pad on the Acorn returns to the Orchard.
+ACORN, AR = (80.0, 14.0, -30.0), 4.5
+acorn_mat = material("Acorn", (0.72, 0.52, 0.30), 0.5)
+planet("Acorn", ACORN, AR, acorn_mat, grav_radius=13.0, strength=22.0, segments=40)
+under = Vector(ORCHARD) + Vector((3.0, 0, -OH - 0.05))
+e = ent("PadToAcorn", "launchpad", under, apo_speed=30.0)
+orient(e, (Vector(ACORN) - under).normalized())
+bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=1.4, depth=0.3, location=under)
+finish(bpy.context.object, "PadToAcornDisc", pad_mat)
+ent("CheckpointOrchardUnder", "checkpoint", under + Vector((-4.0, 0, -1.05)))
+for i in range(3):  # finish the shard line round the bottom edge to the pad
+    ent(f"ShardOrchardUnder{i}", "shard", Vector(ORCHARD) + Vector((OH - 1.5 * i, 0, -OH - 1.0)))
+ent("CoreAcorn", "core", surface(ACORN, AR, -60, 0, 1.6)[0])  # the hidden Core, on the moon's far side
+ent("CheckpointAcorn", "checkpoint", surface(ACORN, AR, 40, 200, 1.05)[0])
+for i, (lat, lon) in enumerate([(10, 90), (10, 270), (-20, 0)]):
+    tree(f"AcornTree{i}", ACORN, AR, lat, lon, height=2.5)
+p_home, n_home = surface(ACORN, AR, 30, 180, 0.05)
+e = ent("PadAcornHome", "launchpad", p_home, apo_speed=30.0)
+orient(e, n_home)
+bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=1.4, depth=0.3, location=p_home)
+orient(finish(bpy.context.object, "PadAcornHomeDisc", pad_mat), n_home)
+
 # Launch tuning from the game's own movement code (build/release/level_sim.exe <pak> tune <pad> <field>):
 # each pad gets the robust launch (+/-2 m/s still lands) whose flight is closest to 2.2 s. Directions
 # are in game coordinates (Y up). Re-run the tuner after moving a pad or a planet.
@@ -219,6 +243,8 @@ PAD_TUNING = {
     "PadOrchardHome": (34.0, (-0.793, 0.127, 0.596)),
     "PadToVine": (43.0, (-0.759, 0.079, 0.647)),
     "PadVineHome": (33.0, (0.552, 0.317, -0.771)),
+    "PadToAcorn": (43.0, (0.788, -0.616, 0.000)),
+    "PadAcornHome": (18.0, (-0.810, 0.587, 0.000)),
 }
 for name, (speed, d) in PAD_TUNING.items():
     e = bpy.data.objects[name]

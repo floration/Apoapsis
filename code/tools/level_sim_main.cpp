@@ -88,6 +88,7 @@ static Flight fly(const Entity& pad, vec3 vel, const MoveTuning& m, const Gravit
     PlayerState s = {};
     GravitySample g0 = gravity_at(pad.pos, &m, grav);
     player_spawn(&s, pad.pos + normalize_or(-g0.g, V3(0, 1, 0)) * 0.05f, 0, &m);
+    player_orient_to_gravity(&s, &m, grav);  // standing on the pad, whichever way is up there
     s.vel = vel;  // as gameplay_step does
     s.flags &= ~(PF_GROUNDED | PF_SLIDING);
     s.flags |= PF_JUMPED;
@@ -164,6 +165,17 @@ int main(int argc, char** argv) {
                s.pos.z, respawns ? " (RESPAWNED)" : "");
     }
 
+    if (argc > 3 && strcmp(argv[2], "trace") == 0) {
+        // level_sim.exe <pak> trace <entity index>: prints the pad's flight every 0.25 s.
+        const Entity& pad = g_map.entity_defs[atoi(argv[3])];
+        for (f32 t = 0.25f; t <= 6.0f; t += 0.25f) {
+            Flight f = fly(pad, pad.dir * pad.value, m, grav, t);
+            printf("t %.2f pos %.1f %.1f %.1f field %d%s%s\n", t, f.at.x, f.at.y, f.at.z, f.field,
+                   f.landed ? " LANDED" : "", f.respawned ? " RESPAWNED" : "");
+            if (f.landed || f.respawned) break;
+        }
+        return 0;
+    }
     if (argc > 4 && strcmp(argv[2], "tune") == 0) {
         // level_sim.exe <pak> tune <entity index> <target field>: searches launch speed and lift
         // (how much of the pad's "up" is added to the aim at the target field's centre) for the
@@ -202,6 +214,19 @@ int main(int argc, char** argv) {
 
     f32 seconds = argc > 2 ? (f32)atof(argv[2]) : 12.0f;
     u32 pads = 0, bad = 0;
+    // Checkpoints: a respawn there must stand the player on ground, not inside it or in the air.
+    for (u32 e = 0; e < g_map.entity_count; ++e) {
+        const Entity& cp = g_map.entity_defs[e];
+        if (cp.type != ENT_CHECKPOINT) continue;
+        Entity still = cp;
+        still.value = 0;
+        Flight f = fly(still, V3(0, 0, 0), m, grav, 3.0f);
+        bool ok = f.landed && length(f.at - cp.pos) < 2.5f;
+        bad += ok ? 0 : 1;
+        printf("checkpoint %u at %.1f %.1f %.1f: %s (%.1f m from it)\n", e, cp.pos.x, cp.pos.y, cp.pos.z,
+               ok ? "stands" : f.respawned ? "RESPAWNED" : f.landed ? "SETTLES FAR AWAY" : "NEVER STANDS",
+               length(f.at - cp.pos));
+    }
     for (u32 e = 0; e < g_map.entity_count; ++e) {
         const Entity& pad = g_map.entity_defs[e];
         if (pad.type != ENT_LAUNCHPAD) continue;
