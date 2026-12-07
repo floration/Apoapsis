@@ -19,6 +19,7 @@ build.bat release      :: optimised build
 build.bat debug game   :: rebuild only game.dll + shaders (hot reloads into a running game)
 build.bat release package  :: release build copied to dist\Apoapsis\ (the weekly build)
 build\debug\apoapsis.exe
+play.bat               :: runs whichever of debug / release was built last
 ```
 
 `build.bat` finds MSVC through `vswhere` and the Vulkan SDK through `%VULKAN_SDK%` (or the newest `C:\VulkanSDK\*`), so it works from a plain command prompt.
