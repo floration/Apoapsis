@@ -16,6 +16,7 @@ struct Win32Window {
     bool resized;
     bool focused;
     bool mouse_captured;
+    bool menu_open;  // the game shows a menu: a click is a UI click, it does not capture the mouse
     u32 dpi;
     u32 width, height;  // client area, pixels
     InputAccum* input;

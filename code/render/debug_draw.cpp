@@ -127,9 +127,9 @@ void dd_grid(DebugDraw* dd, vec3 center, f32 half_size, f32 step, vec4 color) {
 f32 dd_char_width(const DebugDraw* dd) { return dd->font ? (f32)dd->font->cell_w * dd->text_scale : 8.0f; }
 f32 dd_line_height(const DebugDraw* dd) { return dd->font ? (f32)dd->font->cell_h * dd->text_scale : 16.0f; }
 
-static void dd_text_pass(DebugDraw* dd, f32 x, f32 y, u32 color, const char* text) {
+static void dd_text_pass(DebugDraw* dd, f32 x, f32 y, u32 color, const char* text, f32 scale = 1.0f) {
     const FontAtlas* f = dd->font;
-    f32 cw = dd_char_width(dd), ch = dd_line_height(dd);
+    f32 cw = dd_char_width(dd) * scale, ch = dd_line_height(dd) * scale;
     f32 inv_w = 1.0f / (f32)f->width, inv_h = 1.0f / (f32)f->height;
     f32 pen_x = x, pen_y = y;
     for (const char* c = text; *c; ++c) {
@@ -162,6 +162,35 @@ static void dd_text_pass(DebugDraw* dd, f32 x, f32 y, u32 color, const char* tex
         }
         pen_x += cw;
     }
+}
+
+void dd_text_scaled(DebugDraw* dd, f32 x, f32 y, f32 scale, vec4 color, const char* text) {
+    if (!dd->font || !text) return;
+    f32 shadow = maxf(1.0f, std::floor(dd->text_scale * scale + 0.5f));
+    dd_text_pass(dd, x + shadow, y + shadow, dd_pack_color(V4(0, 0, 0, color.w * 0.85f)), text, scale);
+    dd_text_pass(dd, x, y, dd_pack_color(color), text, scale);
+}
+
+void dd_rect(DebugDraw* dd, f32 x, f32 y, f32 w, f32 h, vec4 color) {
+    const FontAtlas* f = dd->font;
+    if (!f || w <= 0.0f || h <= 0.0f) return;
+    if (dd->text_count + 6 > dd->text_capacity) {
+        dd->dropped += 1;
+        return;
+    }
+    // The middle of the atlas's solid cell (the spare one after the last glyph; see font_atlas.cpp).
+    u32 rows = (f->char_count + f->cols - 1) / f->cols;
+    f32 u = ((f32)((f->cols - 1) * f->cell_w) + (f32)f->cell_w * 0.5f) / (f32)f->width;
+    f32 v = ((f32)((rows - 1) * f->cell_h) + (f32)f->cell_h * 0.5f) / (f32)f->height;
+    u32 c = dd_pack_color(color);
+    TextVertex* q = dd->text + dd->text_count;
+    q[0] = {x, y, u, v, c};
+    q[1] = {x + w, y, u, v, c};
+    q[2] = {x + w, y + h, u, v, c};
+    q[3] = {x, y, u, v, c};
+    q[4] = {x + w, y + h, u, v, c};
+    q[5] = {x, y + h, u, v, c};
+    dd->text_count += 6;
 }
 
 void dd_text(DebugDraw* dd, f32 x, f32 y, vec4 color, const char* text) {

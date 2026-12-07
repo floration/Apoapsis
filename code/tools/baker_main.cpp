@@ -29,6 +29,7 @@
 #include "physics/gravity.h"
 #include "game/entities.h"
 #include "game/powerups.h"
+#include "core/level_list.h"
 #include "physics/collision.h"
 
 static void stdout_sink(LogLevel level, const char* message) {
@@ -318,6 +319,10 @@ static void bake_mesh(const Glb* g, const JsonValue* node, const mat4& world, Le
     }
 }
 
+// levels.txt next to the .glb files: warp targets bake to indices into it.
+static char g_level_names[64][LEVEL_NAME_MAX];
+static u32 g_level_count;
+
 static void bake_empty(const JsonValue* node, const mat4& world, Level* lv) {
     const JsonValue* ex = extras_of(node);
     if (!ex) return;
@@ -365,6 +370,20 @@ static void bake_empty(const JsonValue* node, const mat4& world, Level* lv) {
                 e->value = (f32)k;
             }
         }
+    }
+    // Hub doors: apo_warp = "<level name>", apo_cores = Cores needed to open it.
+    const char* warp = json_string(json_get(ex, "apo_warp"), nullptr);
+    if (warp && lv->entity_count < ARRAY_COUNT(lv->entities)) {
+        i32 index = level_list_find(g_level_names, g_level_count, warp);
+        if (index < 0) LOGW("%s: apo_warp '%s' is not in levels.txt (yet); the door stays shut", name, warp);
+        u32 cores = (u32)maxf((f32)json_number(json_get(ex, "apo_cores"), 0), 0.0f);
+        PakEntity* e = &lv->entities[lv->entity_count++];
+        vec3 up = quat_rotate(rot, V3(0, 1, 0));
+        e->type = ENT_WARP;
+        e->pos[0] = pos.x, e->pos[1] = pos.y, e->pos[2] = pos.z;
+        e->dir[0] = up.x, e->dir[1] = up.y, e->dir[2] = up.z;
+        e->radius = (f32)json_number(json_get(ex, "apo_radius"), entity_default_radius(ENT_WARP));
+        e->value = warp_value(index < 0 ? WARP_NO_LEVEL : (u32)index, cores);
     }
     const char* kind = json_string(json_get(ex, "apo_gravity"), nullptr);
     if (!kind) return;
@@ -500,6 +519,23 @@ int wmain(int argc, wchar_t** argv) {
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     u64 exe_time = 0;
     win32_file_time(exe, &exe_time);
+    {
+        // The level order (for warps). A newer levels.txt re-bakes everything, like a newer bake.exe.
+        wchar_t list[MAX_PATH];
+        wsprintfW(list, L"%s\\levels.txt", argv[1]);
+        static char text[16384];
+        u64 got = 0;
+        HANDLE h = CreateFileW(list, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD n = 0;
+            if (ReadFile(h, text, sizeof(text) - 1, &n, nullptr)) got = n;
+            CloseHandle(h);
+        }
+        text[got] = 0;
+        g_level_count = level_list_parse(text, g_level_names, ARRAY_COUNT(g_level_names));
+        u64 list_time = 0;
+        if (win32_file_time(list, &list_time) && list_time > exe_time) exe_time = list_time;
+    }
 
     wchar_t pattern[MAX_PATH];
     wsprintfW(pattern, L"%s\\*.glb", argv[1]);

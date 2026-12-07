@@ -35,6 +35,7 @@ Every build also runs the headless test suite (`apoapsis.exe --test`), and every
 | Space, mouse wheel / A | jump (the wheel is for bunny hopping) |
 | Ctrl or C / B | crouch; at speed it is a slide; in the air it tucks your feet up (crouch-jump) |
 | Left mouse or F / right trigger | use the equipped powerup (fire, hook, roll; see `tuning/powerups.cfg`) |
+| Esc / Start | pause menu: resume, level select, back to the Waystation, restart, settings (FOV, sensitivity, key bindings, volumes, present mode, comfort), quit |
 | R / Y | respawn |
 | M | switch map: flat test map (M1; every powerup is lined up to the right of the spawn) / planetoids with gravity fields (M2) |
 | N | noclip fly camera (N again drops you where you are) |
@@ -58,6 +59,7 @@ Levels are made in Blender and exported as glTF binary (`.glb`) into `assets_src
 - Empties with custom properties are gameplay data: `apo_spawn = 1` (player start, facing the empty's +Y); `apo_gravity` = `point` / `inverted` / `planar` / `line` / `ring` / `box` / `directional` with `apo_radius`, `apo_strength`, `apo_priority`, `apo_blend`, `apo_length` (the empty's scale is the half size of planar, directional and box fields).
 - Meshes with `apo_phase = 1` are phase walls (solid, but the Phase Cloak walks through them; keep them under 2 m thick). Meshes with `apo_water = 1` are water: not solid and they slow you, but with Frost Skates on they are ice you can stand and skate on.
 - Empties with `apo_entity` are gameplay objects (the empty's +Z, Blender's up, is their up): `shard`, `core`, `checkpoint`, `hazard`, `launchpad` (`apo_speed`), `healthup`, `walker`, `flyer`, `anchor` (a grapple point; `apo_radius` is how far off the aim line it still snaps, default 2.5 m) and `powerup` with `apo_power` = `blast` / `grapple` / `skates` / `coil` / `hover` / `phase` / `shell` / `overdrive`. `apo_radius` overrides any trigger radius. Powerup pickups stay in the level, so a player who lost one can come back for it.
+- Hub doors: an empty with `apo_warp = "<level name>"` (a name from `levels.txt`) and `apo_cores = N` opens once the save slot has N Cores; stepping in loads that level. Getting a Core in a level saves and brings you back to `waystation` a few seconds later. A warp to a level that is not in `levels.txt` yet stays shut (the baker says so).
 - A cube with `apo_motion = "slide"` (`apo_axis`, `apo_amplitude`, `apo_period`) or `"spin"` (`apo_axis`, `apo_rate`) is a moving platform.
 - `code/tools/blender/make_orbit_level.py` builds the test level "orbit" and shows all of the above: `blender -b --factory-startup --python code/tools/blender/make_orbit_level.py -- assets_src/levels/orbit.glb`
 - `code/tools/blender/make_garden_level.py` builds World 1's first level, "Garden" (`garden.glb`), which the game starts in. M cycles flat -> planetoids -> orbit -> garden.
@@ -83,6 +85,10 @@ any gravity change that would act on the player right now, and more than 8 edits
 version of the level is kept in `live\history\`; `live_edit.ps1 -Ops undo` steps back one.
 Everything under `live\` is local and ignored by git.
 
+## Saves and settings
+
+Save data lives in `%LOCALAPPDATA%\Apoapsis\`: `settings.bin` (all settings and key bindings) and `slot0.bin`..`slot2.bin` (Cores found per level, unlocked powerups, speed-challenge best times, where you were). Each file is a fixed-size struct with a magic, version, size and checksum (`code/game/save.h`); a damaged or older file is ignored, not half-read. The game starts on the title screen (three slots); the settings can skip it. Editing `tuning/camera.cfg` while the game runs copies its FOV and sensitivity into the settings.
+
 ## Debug tools, quality settings and performance
 
 - `` ` `` (left of 1) opens the console: type a tuning name and a value to change it live (`jump_velocity 9.5`), a name alone to see it, `list <text>`, `map <n>`, `god`, `respawn`, `noclip`, `help`.
@@ -91,6 +97,7 @@ Everything under `live\` is local and ignored by git.
 - `tuning/graphics.cfg`: MSAA, shadows and bloom, applied live (turn them down for integrated GPUs).
 - `apoapsis.exe --perf` benchmarks the default level for 20 s with the camera sweeping, then writes frame-time percentiles, GPU pass times and a PASS/FAIL against the 144 and 60 fps budgets to `logs\perf.log`.
 - `build.bat` checks the library rule: any `#include` that is not a project file, a C++ standard header, a Windows SDK header or `vulkan/vulkan.h` is reported (`code/tools/check_includes.ps1`).
+
 ## Logs
 
 Every launch writes `logs\session_<date>_<time>.log` and a copy at `logs\latest.log` (the newest 30 sessions are kept). A session log has the build and commit, OS, CPU, RAM, displays and GPU; the test results; every Vulkan validation message; every key and mouse-button press, focus, resize, fullscreen and hotkey change; hot reloads; a performance summary every 5 seconds (fps, frame-time min/avg/max, hitches, ticks, dropped ticks, present mode, GPU memory); a gameplay snapshot every 5 seconds; and the shutdown summary. If the game crashes, the log ends with a symbolised call stack and a `.dmp` minidump is written next to it (`apoapsis.exe --crash-test` checks this). `apoapsis.exe --test` writes `logs\headless_tests.log`.

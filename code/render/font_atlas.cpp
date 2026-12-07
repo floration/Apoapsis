@@ -52,6 +52,9 @@ bool font_bake_gdi(Arena* arena, const wchar_t* face, u32 pixel_height, FontAtla
             // Grayscale antialiasing: all channels match, take green.
             out->pixels[p] = (u8)((src[p] >> 8) & 0xFF);
         }
+        // The spare cell after the last glyph is solid: filled rectangles sample its middle.
+        for (u32 y = 0; y < cell_h; ++y)
+            for (u32 x = 0; x < cell_w; ++x) out->pixels[(rows - 1) * cell_h * width + y * width + (cols - 1) * cell_w + x] = 255;
         SelectObject(dc, old_bitmap);
         out->width = width;
         out->height = height;
