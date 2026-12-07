@@ -327,6 +327,14 @@ void player_tick_world(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m
     // Local frame: physics up from gravity at the capsule's centre. In the void there is no
     // gravity and up stays as it was (momentum carries you).
     GravitySample gs = gravity_at(s->pos + s->up * (s->height * 0.5f), m, grav);
+    if (world->play && world->play->bosses.grav_override) {  // a boss is flipping gravity (Inverter, Heart)
+        const BossWorld* bw = &world->play->bosses;
+        vec3 center = s->pos + s->up * (s->height * 0.5f);
+        if (length(center - bw->grav_center) < bw->grav_radius) {
+            gs.g = normalize_or(bw->grav_target - center, -s->up) * bw->grav_strength;
+            gs.in_void = false;
+        }
+    }
     vec3 g = gs.g;
     if (gs.in_void) {
         s->void_time += dt;
@@ -661,6 +669,7 @@ void sim_step(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const S
     player_tick_world(s, cmd, m, world, dt, dbg);
     GameplayState* g = world->play;
     if (g) gameplay_step(g, s, m, dt);
+    if (g) bosses_step(g, s, m, world, dt);  // before enemies_step, which consumes the pound landing
     if (g) enemies_step(g, s, m, world, dt);
     bool bad = !std::isfinite(s->pos.x) || !std::isfinite(s->pos.y) || !std::isfinite(s->pos.z) ||
                !std::isfinite(s->vel.x) || !std::isfinite(s->vel.y) || !std::isfinite(s->vel.z);

@@ -6,6 +6,7 @@
 
 #include "game/entities.cpp"
 #include "game/enemies.cpp"
+#include "game/bosses.cpp"
 #include "game/player_move.cpp"
 #include "game/replay.cpp"
 #include "game/test_map.cpp"
@@ -16,6 +17,7 @@
 #include <cstring>
 
 #include "core/core_test.h"
+#include "core/mesh_gen.h"
 
 static const f32 TICK = 0.001f;
 
@@ -1125,7 +1127,268 @@ static void test_enemies(TestContext* t) {
     for (u32 i = 0; i < 1000; ++i) sim_step(&s, &idle, &m, &world, TICK, nullptr);
     TEST_CHECK(t, g.entities.items[0].pos.z > -6.0f || (g.events & EV_HURT) || g.health < 3);
 }
+// Bosses: each one is driven headlessly to defeat using its intended weakness, checking the tells,
+// phases and the Core it drops. The player is placed directly; bosses_step runs on its own.
+static void boss_world_sphere(CollWorld* w, GravityWorld* gw, vec3 c, f32 r) {
+    static vec3 ico[ICOSPHERE_VERTS];
+    coll_clear(w);
+    u32 n = icosphere_build(ICOSPHERE_SUBDIV, ico);
+    for (u32 i = 0; i + 2 < n; i += 3) coll_add_tri(w, c + ico[i] * r, c + ico[i + 1] * r, c + ico[i + 2] * r);
+    coll_build_bvh(w);
+    gravity_clear(gw);
+    gravity_add(gw, GRAV_POINT, c, r + 25.0f, 25.0f, 0);
+}
+
+static PlayerState boss_player(const MoveTuning* m, vec3 feet, vec3 up) {
+    PlayerState p = {};
+    player_spawn(&p, feet, 0, m);
+    p.up = p.body_up = up;
+    p.frame = quat_from_to(V3(0, 1, 0), up);
+    p.flags |= PF_GROUNDED;
+    return p;
+}
+
+static u32 boss_run(GameplayState* g, PlayerState* p, const MoveTuning* m, const SimWorld* w, f32 seconds) {
+    u32 ev = 0;
+    for (u32 i = 0; i < (u32)(seconds / TICK); ++i) {
+        g->events = 0;
+        p->spin_time = maxf(p->spin_time - TICK, 0.0f);
+        bosses_step(g, p, m, w, TICK);
+        ev |= g->bosses.bosses[0].events;
+    }
+    return ev;
+}
+
+static Entity boss_def(u32 kind, vec3 pos, vec3 axis, f32 arena) {
+    Entity e = {};
+    e.type = ENT_BOSS;
+    e.pos = pos;
+    e.dir = axis;
+    e.radius = arena;
+    e.value = (f32)kind;
+    return e;
+}
+
+static void test_bosses(TestContext* t) {
+    MoveTuning m = test_tuning();
+    static GameplayState g;
+    static GravityWorld gw;
+    vec3 up = V3(0, 1, 0);
+
+    // STRIDER: hit its back while it is crouched (wind-up or dizzy), three times.
+    {
+        vec3 c = V3(0, 0, 0);
+        boss_world_sphere(&g_tw, &gw, c, 14.0f);
+        SimWorld w = {&g_tw, &gw, V3(0, 14.05f, 0), 0, nullptr, &g};
+        Entity d = boss_def(BOSS_STRIDER, V3(0, 16.0f, 0), up, 20.0f);
+        gameplay_reset(&g, &d, 1, w.spawn_pos, 0);
+        TEST_CHECK(t, g.bosses.count == 1 && g.bosses.bosses[0].phase == 1);
+        PlayerState p = boss_player(&m, V3(0, 14.05f, 10) * (14.05f / length(V3(0, 14.05f, 10))), up);
+        u32 tells = 0, hits = 0;
+        for (u32 round = 0; round < 3; ++round) {
+            for (u32 i = 0; i < 20000 && !strider_crouched(&g.bosses.bosses[0]); ++i) {
+                g.health = 3;
+                u32 e0 = boss_run(&g, &p, &m, &w, TICK);
+                if (e0 & BEV_TELL) tells++;
+            }
+            vec3 center;
+            f32 r;
+            strider_body(&g.bosses.bosses[0], &center, &r);
+            const BossState* b = &g.bosses.bosses[0];
+            p = boss_player(&m, center + b->up * (r + 0.3f), b->up);
+            p.flags &= ~PF_GROUNDED;
+            p.vel = -b->up * 3.0f;
+            if (boss_run(&g, &p, &m, &w, TICK) & BEV_HIT) hits++;
+            p = boss_player(&m, c + normalize_or(c - center, up) * 14.05f, up);  // get clear
+            boss_run(&g, &p, &m, &w, 2.6f);
+        }
+        TEST_CHECK(t, tells >= 1 && hits == 3);
+        TEST_CHECK(t, g.bosses.bosses[0].phase == 4 && g.cores_total == 1);
+    }
+
+    // LANTERN: the beam hurts; during the overheat the spin hits its core.
+    {
+        vec3 c = V3(0, 0, 0);
+        coll_clear(&g_tw);
+        gravity_clear(&gw);
+        gravity_add(&gw, GRAV_RING, c, 15.0f, 25.0f, 0)->length = 14.0f;
+        SimWorld w = {&g_tw, &gw, V3(0, 0, 0), 0, nullptr, &g};
+        Entity d = boss_def(BOSS_LANTERN, c, up, 14.0f);
+        gameplay_reset(&g, &d, 1, V3(0, 0, 0), 0);
+        BossState* b = &g.bosses.bosses[0];
+        // Stand on top of the tube where the beam will pass: it hurts.
+        vec3 tt, bb;
+        basis_from_normal(up, &tt, &bb);
+        f32 pa = b->angle + 0.4f;
+        vec3 spot = c + (tt * std::cos(pa) + bb * std::sin(pa)) * 14.0f + up * 4.25f;
+        PlayerState p = boss_player(&m, spot, up);
+        g.health = 3;
+        boss_run(&g, &p, &m, &w, 1.5f);
+        TEST_CHECK(t, g.health < 3);
+        u32 hits = 0;
+        for (u32 round = 0; round < 3; ++round) {
+            p = boss_player(&m, c + up * 30.0f, up);  // out of the beam
+            for (u32 i = 0; i < 40000 && g.bosses.bosses[0].action != LA_OVERHEAT; ++i) boss_run(&g, &p, &m, &w, TICK);
+            p = boss_player(&m, lantern_turret(b) + tt * 1.2f, up);
+            p.spin_time = 0.3f;
+            if (boss_run(&g, &p, &m, &w, 0.05f) & BEV_HIT) hits++;
+            p = boss_player(&m, c + up * 30.0f, up);
+            boss_run(&g, &p, &m, &w, 5.0f);
+        }
+        TEST_CHECK(t, hits == 3 && b->phase == 4);
+    }
+
+    // BURROWER: spin its head while it is out, then stomp it.
+    {
+        vec3 c = V3(0, 0, 0);
+        boss_world_sphere(&g_tw, &gw, c, 16.0f);
+        SimWorld w = {&g_tw, &gw, V3(0, 16.05f, 0), 0, nullptr, &g};
+        Entity d = boss_def(BOSS_BURROWER, c, up, 16.0f);
+        gameplay_reset(&g, &d, 1, w.spawn_pos, 0);
+        BossState* b = &g.bosses.bosses[0];
+        PlayerState p = boss_player(&m, V3(0, 16.05f, 0), up);
+        u32 hits = 0;
+        for (u32 round = 0; round < 3; ++round) {
+            for (u32 i = 0; i < 40000 && !(b->action == BU_ARC && b->t > 1.0f); ++i) boss_run(&g, &p, &m, &w, TICK);
+            p = boss_player(&m, b->pos - b->up * 1.0f, b->up);
+            p.spin_time = 0.3f;
+            boss_run(&g, &p, &m, &w, TICK);
+            TEST_CHECK(t, b->action == BU_STUNNED);
+            p = boss_player(&m, b->pos + b->up * 0.5f, b->up);
+            p.flags &= ~PF_GROUNDED;
+            p.vel = -b->up * 2.0f;
+            if (boss_run(&g, &p, &m, &w, TICK) & BEV_HIT) hits++;
+            p = boss_player(&m, b->pos + b->up * 30.0f, up);
+            boss_run(&g, &p, &m, &w, 3.0f);
+            p = boss_player(&m, V3(0, 16.05f, 0), up);
+        }
+        TEST_CHECK(t, hits == 3 && b->phase == 4);
+    }
+
+    // INVERTER: gravity flips; bombs batted back with the spin damage the ship.
+    {
+        vec3 c = V3(0, 0, 0);
+        coll_clear(&g_tw);
+        gravity_clear(&gw);
+        SimWorld w = {&g_tw, &gw, V3(0, -8, 0), 0, nullptr, &g};
+        Entity d = boss_def(BOSS_INVERTER, c, up, 16.0f);
+        gameplay_reset(&g, &d, 1, w.spawn_pos, 0);
+        BossState* b = &g.bosses.bosses[0];
+        PlayerState p = boss_player(&m, V3(0, -8, 0), up);
+        g.health = 99;
+        boss_run(&g, &p, &m, &w, 0.1f);
+        vec3 target0 = g.bosses.grav_target;
+        u32 ev = boss_run(&g, &p, &m, &w, 9.0f);
+        TEST_CHECK(t, (ev & BEV_FLIP) && length(g.bosses.grav_target - target0) > 10.0f);
+        u32 hits = 0;
+        for (u32 i = 0; i < 200000 && b->phase <= 3; ++i) {
+            g.health = 99;
+            // Stand under the newest bomb and spin as it arrives.
+            p.spin_time = 0.0f;
+            for (u32 k = 0; k < g.bosses.projectile_count; ++k) {
+                Projectile* pr = &g.bosses.projectiles[k];
+                if (pr->kind == PROJ_BOMB && !pr->deflected) {
+                    p = boss_player(&m, pr->pos - up * 1.0f, up);
+                    p.spin_time = 0.2f;
+                    break;
+                }
+            }
+            if (boss_run(&g, &p, &m, &w, TICK) & BEV_HIT) hits++;
+        }
+        TEST_CHECK(t, hits == 3 && b->phase == 4);
+    }
+
+    // ADMIRAL: rides its hull; stomp it three times; it changes hull each phase.
+    {
+        coll_clear(&g_tw);
+        static KinSet ks;
+        ks.count = 0;
+        for (u32 i = 0; i < 3; ++i) {
+            KinBody* k = &ks.b[ks.count++];
+            *k = {};
+            k->motion = KIN_SLIDE;
+            k->center0 = V3(0, 0, -10.0f + 10.0f * (f32)i);
+            k->rot0 = quat_identity();
+            k->half = V3(7, 0.6f, 3);
+            k->axis = V3(1, 0, 0);
+            k->amplitude = 6;
+            k->period = 7;
+            k->first_tri = g_tw.count;
+            g_tw.current_body = (i32)i;
+            coll_add_box(&g_tw, k->center0, k->half, k->rot0);
+            g_tw.current_body = -1;
+        }
+        gravity_clear(&gw);
+        SimWorld w = {&g_tw, nullptr, V3(0, 1, -20), 0, &ks, &g};
+        Entity d = boss_def(BOSS_ADMIRAL, V3(0, 0.6f, 10), up, 20.0f);
+        gameplay_reset(&g, &d, 1, w.spawn_pos, 0);
+        BossState* b = &g.bosses.bosses[0];
+        PlayerState p = boss_player(&m, V3(0, 1, -20), up);
+        u32 hits = 0, hull_changes = 0;
+        for (u32 round = 0; round < 3; ++round) {
+            for (u32 i = 0; i < 3000; ++i) {  // longer than the post-hit invulnerability
+                kin_update(&ks, &g_tw, (f32)(round * 3000 + i) * TICK, TICK);
+                g.health = 99;
+                boss_run(&g, &p, &m, &w, TICK);
+            }
+            u32 hull = b->hull;
+            p = boss_player(&m, b->pos + up * 1.8f, up);
+            p.flags &= ~PF_GROUNDED;
+            p.vel = -up * 2.0f;
+            if (boss_run(&g, &p, &m, &w, TICK) & BEV_HIT) hits++;
+            boss_run(&g, &p, &m, &w, TICK);
+            if (b->hull != hull) hull_changes++;
+            p = boss_player(&m, V3(0, 1, -20), up);
+        }
+        TEST_CHECK(t, hits == 3 && b->phase == 4 && hull_changes >= 2);
+    }
+
+    // HEART: beam then overheat (spin the eye), bombs batted back, then stomp the sunken eye.
+    {
+        vec3 c = V3(0, 0, 0);
+        boss_world_sphere(&g_tw, &gw, c, 12.0f);
+        SimWorld w = {&g_tw, &gw, V3(0, -12.05f, 0), 0, nullptr, &g};
+        Entity d = boss_def(BOSS_HEART, c, up, 12.0f);
+        gameplay_reset(&g, &d, 1, w.spawn_pos, 0);
+        BossState* b = &g.bosses.bosses[0];
+        PlayerState p = boss_player(&m, V3(0, -12.05f, 0), -up);
+        for (u32 i = 0; i < 40000 && b->action != 1; ++i) {
+            g.health = 99;
+            boss_run(&g, &p, &m, &w, TICK);
+        }
+        p = boss_player(&m, b->pos + up * 0.5f, up);
+        p.spin_time = 0.3f;
+        TEST_CHECK(t, (boss_run(&g, &p, &m, &w, TICK) & BEV_HIT) && b->phase == 2);
+        p = boss_player(&m, V3(0, -12.05f, 0), -up);
+        for (u32 i = 0; i < 100000 && b->phase == 2; ++i) {
+            g.health = 99;
+            p.spin_time = 0.0f;
+            for (u32 k = 0; k < g.bosses.projectile_count; ++k) {
+                Projectile* pr = &g.bosses.projectiles[k];
+                if (pr->kind == PROJ_BOMB && !pr->deflected && pr->life < 6.6f) {
+                    p = boss_player(&m, pr->pos + up * 0.5f, up);
+                    p.spin_time = 0.2f;
+                    break;
+                }
+            }
+            boss_run(&g, &p, &m, &w, TICK);
+        }
+        TEST_CHECK(t, b->phase == 3);
+        p = boss_player(&m, V3(0, -12.05f, 0), -up);
+        for (u32 i = 0; i < 40000 && b->action != 1; ++i) {
+            g.health = 99;
+            boss_run(&g, &p, &m, &w, TICK);
+        }
+        boss_run(&g, &p, &m, &w, TICK);  // the eye sinks on the next tick
+        p = boss_player(&m, b->pos + up * 0.4f, up);
+        p.flags &= ~PF_GROUNDED;
+        p.vel = -up * 2.0f;
+        boss_run(&g, &p, &m, &w, TICK);
+        TEST_CHECK(t, b->phase == 4 && g.cores_total == 1);
+    }
+}
 static const TestCase g_game_tests[] = {
+    {"game.bosses", test_bosses},
     {"game.enemies", test_enemies},
     {"move.techniques", test_techniques},
     {"game.gameplay", test_gameplay},
