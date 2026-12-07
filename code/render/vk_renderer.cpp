@@ -16,6 +16,16 @@
 static const wchar_t* g_shader_files[SHADER_COUNT] = {
     L"mesh.vert.spv", L"mesh.frag.spv", L"line.vert.spv", L"line.frag.spv", L"text.vert.spv", L"text.frag.spv",
     L"sky.vert.spv",  L"sky.frag.spv",  L"atmo.frag.spv", L"shadow.vert.spv",
+    L"post.vert.spv", L"bloom_down.frag.spv", L"bloom_up.frag.spv", L"composite.frag.spv",
+};
+
+#define HDR_TEXTURE_SLOT 2
+#define BLOOM_TEXTURE_SLOT 3  // ..3 + BLOOM_LEVELS - 1
+
+struct PostPush {
+    u32 src, src2;
+    f32 texel_x, texel_y;
+    f32 params[4];
 };
 
 // Sun shadow map: one orthographic map centred on the camera (levels are small; cascades later
@@ -282,6 +292,31 @@ static void destroy_swapchain_resources(Renderer* r) {
     r->image_count = 0;
     gpu_destroy_image(&r->mem, &r->color_msaa);
     gpu_destroy_image(&r->mem, &r->depth);
+    gpu_destroy_image(&r->mem, &r->hdr);
+    for (u32 i = 0; i < BLOOM_LEVELS; ++i) gpu_destroy_image(&r->mem, &r->bloom[i]);
+    r->bloom_count = 0;
+}
+
+static void write_texture_slot(Renderer* r, u32 slot, VkImageView view) {
+    for (u32 i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+        if (!r->frames[i].set) continue;
+        VkDescriptorImageInfo image = {r->sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = r->frames[i].set;
+        write.dstBinding = 1;
+        write.dstArrayElement = slot;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &image;
+        vkUpdateDescriptorSets(r->device, 1, &write, 0, nullptr);
+    }
+}
+
+// The HDR target and bloom chain go into the bindless table at fixed slots.
+static void write_post_descriptors(Renderer* r) {
+    if (!r->hdr.view) return;
+    write_texture_slot(r, HDR_TEXTURE_SLOT, r->hdr.view);
+    for (u32 i = 0; i < r->bloom_count; ++i) write_texture_slot(r, BLOOM_TEXTURE_SLOT + i, r->bloom[i].view);
 }
 
 // The surface format is chosen once, before the first swapchain, so pipelines can be built
@@ -371,8 +406,23 @@ static bool create_swapchain(Renderer* r, u32 width, u32 height) {
         VK_CHECK(vkCreateSemaphore(r->device, &sem, nullptr, &r->render_done[i]));
     }
 
+    // The scene renders to an HDR target (resolved from MSAA), then bloom and the tonemap write the swapchain.
+    if (!gpu_create_image(&r->mem, extent.width, extent.height, r->hdr_format,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_SAMPLE_COUNT_1_BIT,
+                          VK_IMAGE_ASPECT_COLOR_BIT, &r->hdr))
+        return false;
+    r->bloom_count = 0;
+    for (u32 i = 0; i < BLOOM_LEVELS; ++i) {
+        u32 w = extent.width >> (i + 1), h = extent.height >> (i + 1);
+        if (w < 8 || h < 8) break;
+        if (!gpu_create_image(&r->mem, w, h, r->hdr_format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                              VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &r->bloom[i]))
+            return false;
+        r->bloom_count = i + 1;
+    }
+    write_post_descriptors(r);
     if (r->samples != VK_SAMPLE_COUNT_1_BIT) {
-        if (!gpu_create_image(&r->mem, extent.width, extent.height, r->swap_format,
+        if (!gpu_create_image(&r->mem, extent.width, extent.height, r->hdr_format,
                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT, r->samples,
                               VK_IMAGE_ASPECT_COLOR_BIT, &r->color_msaa))
             return false;
@@ -419,6 +469,9 @@ struct PipelineDesc {
     bool depth_test;
     bool depth_write;
     u32 blend;  // 0 none, 1 alpha, 2 additive
+    VkFormat format;               // colour target; 0 = the HDR scene format
+    VkSampleCountFlagBits samples; // 0 = the scene's MSAA count
+    bool no_depth;                 // no depth attachment (post passes, the HUD)
 };
 
 static VkPipeline create_pipeline(Renderer* r, const PipelineDesc& d) {
@@ -455,7 +508,7 @@ static VkPipeline create_pipeline(Renderer* r, const PipelineDesc& d) {
         raster.lineWidth = 1.0f;
 
         VkPipelineMultisampleStateCreateInfo msaa = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-        msaa.rasterizationSamples = r->samples;
+        msaa.rasterizationSamples = d.samples ? d.samples : r->samples;
 
         VkPipelineDepthStencilStateCreateInfo depth = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         depth.depthTestEnable = d.depth_test ? VK_TRUE : VK_FALSE;
@@ -485,8 +538,9 @@ static VkPipeline create_pipeline(Renderer* r, const PipelineDesc& d) {
 
         VkPipelineRenderingCreateInfo rendering = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
         rendering.colorAttachmentCount = 1;
-        rendering.pColorAttachmentFormats = &r->swap_format;
-        rendering.depthAttachmentFormat = r->depth_format;
+        VkFormat color_format = d.format ? d.format : r->hdr_format;
+        rendering.pColorAttachmentFormats = &color_format;
+        rendering.depthAttachmentFormat = d.no_depth ? VK_FORMAT_UNDEFINED : r->depth_format;
 
         VkGraphicsPipelineCreateInfo info = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         info.pNext = &rendering;
@@ -635,7 +689,17 @@ static bool build_pipelines(Renderer* r) {
     PipelineDesc line = {L"line.vert.spv", L"line.frag.spv", &line_binding, line_attrs, 2,
                          VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_CULL_MODE_NONE, true, false, 1};
     PipelineDesc text = {L"text.vert.spv", L"text.frag.spv", &text_binding, text_attrs, 3,
-                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_CULL_MODE_NONE, false, false, 1};
+                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_CULL_MODE_NONE, false, false, 1, r->swap_format,
+                         VK_SAMPLE_COUNT_1_BIT, true};
+    PipelineDesc down = {L"post.vert.spv", L"bloom_down.frag.spv", nullptr, nullptr, 0,
+                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_CULL_MODE_NONE, false, false, 0, VK_FORMAT_UNDEFINED,
+                         VK_SAMPLE_COUNT_1_BIT, true};
+    PipelineDesc upd = {L"post.vert.spv", L"bloom_up.frag.spv", nullptr, nullptr, 0,
+                        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_CULL_MODE_NONE, false, false, 2, VK_FORMAT_UNDEFINED,
+                        VK_SAMPLE_COUNT_1_BIT, true};
+    PipelineDesc comp = {L"post.vert.spv", L"composite.frag.spv", nullptr, nullptr, 0,
+                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_CULL_MODE_NONE, false, false, 0, r->swap_format,
+                         VK_SAMPLE_COUNT_1_BIT, true};
     PipelineDesc sky = {L"sky.vert.spv", L"sky.frag.spv", nullptr, nullptr, 0,
                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_CULL_MODE_NONE, true, false, 0};
     PipelineDesc atmo = {L"mesh.vert.spv", L"atmo.frag.spv", &mesh_binding, mesh_attrs, 2,
@@ -647,6 +711,16 @@ static bool build_pipelines(Renderer* r) {
     VkPipeline p_sky = create_pipeline(r, sky);
     VkPipeline p_atmo = create_pipeline(r, atmo);
     VkPipeline p_shadow = create_shadow_pipeline(r, &mesh_binding, mesh_attrs, 2);
+    VkPipeline p_down = create_pipeline(r, down);
+    VkPipeline p_up = create_pipeline(r, upd);
+    VkPipeline p_comp = create_pipeline(r, comp);
+    if (!p_down || !p_up || !p_comp) {
+        LOGE("post-processing pipelines failed");
+        if (p_down) vkDestroyPipeline(r->device, p_down, nullptr);
+        if (p_up) vkDestroyPipeline(r->device, p_up, nullptr);
+        if (p_comp) vkDestroyPipeline(r->device, p_comp, nullptr);
+        p_down = p_up = p_comp = VK_NULL_HANDLE;
+    }
     if (!p_shadow) LOGW("shadow pipeline failed; shadows off");
     if (!p_mesh || !p_line || !p_text || !p_sky || !p_atmo) {
         if (p_sky) vkDestroyPipeline(r->device, p_sky, nullptr);
@@ -668,6 +742,14 @@ static bool build_pipelines(Renderer* r) {
     r->atmo_pipeline = p_atmo;
     if (r->shadow_pipeline) vkDestroyPipeline(r->device, r->shadow_pipeline, nullptr);
     r->shadow_pipeline = p_shadow;
+    if (p_comp) {
+        if (r->bloom_down_pipeline) vkDestroyPipeline(r->device, r->bloom_down_pipeline, nullptr);
+        if (r->bloom_up_pipeline) vkDestroyPipeline(r->device, r->bloom_up_pipeline, nullptr);
+        if (r->composite_pipeline) vkDestroyPipeline(r->device, r->composite_pipeline, nullptr);
+        r->bloom_down_pipeline = p_down;
+        r->bloom_up_pipeline = p_up;
+        r->composite_pipeline = p_comp;
+    }
     return true;
 }
 
@@ -921,6 +1003,7 @@ bool renderer_init(Renderer* r, Arena* permanent, HINSTANCE instance, HWND hwnd,
                  : (counts & VK_SAMPLE_COUNT_2_BIT) ? VK_SAMPLE_COUNT_2_BIT
                                                     : VK_SAMPLE_COUNT_1_BIT;
     r->depth_format = VK_FORMAT_D32_SFLOAT;
+    r->hdr_format = VK_FORMAT_R16G16B16A16_SFLOAT;
 
     if (!choose_surface_format(r)) return false;
     // A minimised start has no swapchain yet; the first visible frame creates it.
@@ -930,6 +1013,7 @@ bool renderer_init(Renderer* r, Arena* permanent, HINSTANCE instance, HWND hwnd,
     if (!create_descriptors(r) || !create_frames(r) || !create_cube(r) || !create_sphere(r) || !create_torus(r) ||
         !create_shadow_map(r))
         return false;
+    write_post_descriptors(r);  // the swapchain (and HDR target) may predate the descriptor sets
     if (!build_pipelines(r)) return false;
     read_shader_times(r, r->shader_times);
     return true;
@@ -964,6 +1048,9 @@ void renderer_shutdown(Renderer* r) {
     if (r->sampler) vkDestroySampler(r->device, r->sampler, nullptr);
     if (r->shadow_sampler) vkDestroySampler(r->device, r->shadow_sampler, nullptr);
     if (r->shadow_pipeline) vkDestroyPipeline(r->device, r->shadow_pipeline, nullptr);
+    if (r->bloom_down_pipeline) vkDestroyPipeline(r->device, r->bloom_down_pipeline, nullptr);
+    if (r->bloom_up_pipeline) vkDestroyPipeline(r->device, r->bloom_up_pipeline, nullptr);
+    if (r->composite_pipeline) vkDestroyPipeline(r->device, r->composite_pipeline, nullptr);
     gpu_destroy_image(&r->mem, &r->shadow_map);
     if (r->descriptor_pool) vkDestroyDescriptorPool(r->device, r->descriptor_pool, nullptr);
     if (r->pipeline_layout) vkDestroyPipelineLayout(r->device, r->pipeline_layout, nullptr);
@@ -1126,9 +1213,10 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
     }
     VkImage swap_image = r->images[image_index];
     bool msaa = r->samples != VK_SAMPLE_COUNT_1_BIT;
-    image_barrier(cmd, swap_image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
-                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    image_barrier(cmd, r->hdr.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
     if (msaa) {
         image_barrier(cmd, r->color_msaa.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -1143,14 +1231,14 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
     VkRenderingAttachmentInfo color = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    color.imageView = msaa ? r->color_msaa.view : r->image_views[image_index];
+    color.imageView = msaa ? r->color_msaa.view : r->hdr.view;
     color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     color.storeOp = msaa ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
     color.clearValue.color = {{frame->clear_color.x, frame->clear_color.y, frame->clear_color.z, 1.0f}};
     if (msaa) {
         color.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-        color.resolveImageView = r->image_views[image_index];
+        color.resolveImageView = r->hdr.view;
         color.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     }
     VkRenderingAttachmentInfo depth = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -1213,22 +1301,110 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
         vkCmdDraw(cmd, line_count, 1, 0, 0);
     }
 
-    // Debug text
-    if (text_count && r->font_image.image) {
-        VkDeviceSize zero = 0;
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->text_pipeline);
-        vkCmdBindVertexBuffers(cmd, 0, 1, &f->text_vertices.buffer, &zero);
-        TextPush push = {(f32)r->extent.width, (f32)r->extent.height, 0, 0};
+    vkCmdEndRendering(cmd);
+
+    // Post: bloom chain (threshold + downsample, then tent upsample back up), then the tonemapped
+    // composite into the swapchain, with the HUD text on top.
+    image_barrier(cmd, r->hdr.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    bool bloom = r->composite_pipeline && r->bloom_count > 0 && frame->bloom_strength > 0.0f;
+    auto post_pass = [&](GpuImage* target, VkAttachmentLoadOp load, VkPipeline pipeline, const PostPush& push) {
+        VkRenderingAttachmentInfo att = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        att.imageView = target->view;
+        att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        att.loadOp = load;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {target->width, target->height}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &att;
+        vkCmdBeginRendering(cmd, &ri);
+        VkViewport vp = {0, 0, (f32)target->width, (f32)target->height, 0, 1};
+        VkRect2D sc = {{0, 0}, {target->width, target->height}};
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &sc);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         vkCmdPushConstants(cmd, r->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(push), &push);
-        vkCmdDraw(cmd, text_count, 1, 0, 0);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRendering(cmd);
+    };
+    if (bloom) {
+        for (u32 i = 0; i < r->bloom_count; ++i) {
+            GpuImage* dst = &r->bloom[i];
+            const GpuImage* src = i == 0 ? &r->hdr : &r->bloom[i - 1];
+            image_barrier(cmd, dst->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            PostPush push = {i == 0 ? (u32)HDR_TEXTURE_SLOT : (u32)(BLOOM_TEXTURE_SLOT + i - 1), 0, 1.0f / (f32)src->width,
+                             1.0f / (f32)src->height, {i == 0 ? maxf(frame->bloom_threshold, 0.01f) : 0.0f, 0, 0, 0}};
+            post_pass(dst, VK_ATTACHMENT_LOAD_OP_DONT_CARE, r->bloom_down_pipeline, push);
+            image_barrier(cmd, dst->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        }
+        for (i32 i = (i32)r->bloom_count - 2; i >= 0; --i) {
+            GpuImage* dst = &r->bloom[i];
+            const GpuImage* src = &r->bloom[i + 1];
+            image_barrier(cmd, dst->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                          VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            PostPush push = {(u32)(BLOOM_TEXTURE_SLOT + i + 1), 0, 1.0f / (f32)src->width, 1.0f / (f32)src->height, {0, 0, 0, 0}};
+            post_pass(dst, VK_ATTACHMENT_LOAD_OP_LOAD, r->bloom_up_pipeline, push);
+            image_barrier(cmd, dst->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        }
     }
 
-    vkCmdEndRendering(cmd);
+    image_barrier(cmd, swap_image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    {
+        VkRenderingAttachmentInfo att = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        att.imageView = r->image_views[image_index];
+        att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, r->extent};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &att;
+        vkCmdBeginRendering(cmd, &ri);
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+        if (r->composite_pipeline) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->composite_pipeline);
+            PostPush push = {HDR_TEXTURE_SLOT, BLOOM_TEXTURE_SLOT, 0, 0,
+                             {bloom ? frame->bloom_strength : 0.0f, frame->exposure > 0.0f ? frame->exposure : 1.0f, 0, 0}};
+            vkCmdPushConstants(cmd, r->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                               sizeof(push), &push);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+        }
+
+        // HUD text, straight onto the swapchain after the tonemap.
+        if (text_count && r->font_image.image) {
+            VkDeviceSize zero = 0;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r->text_pipeline);
+            vkCmdBindVertexBuffers(cmd, 0, 1, &f->text_vertices.buffer, &zero);
+            TextPush push = {(f32)r->extent.width, (f32)r->extent.height, 0, 0};
+            vkCmdPushConstants(cmd, r->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                               sizeof(push), &push);
+            vkCmdDraw(cmd, text_count, 1, 0, 0);
+        }
+        vkCmdEndRendering(cmd);
+    }
     image_barrier(cmd, swap_image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                   VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0);
-    vkEndCommandBuffer(cmd);
+                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0);    vkEndCommandBuffer(cmd);
 
     VkSemaphoreSubmitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     wait.semaphore = f->image_acquired;

@@ -44,6 +44,7 @@ struct SceneTuning {
     f32 checker;  // multiplier on every surface's checker pattern
     f32 atmosphere;  // planet atmosphere glow strength (0 = off)
     f32 atmosphere_scale;  // shell radius / planet radius
+    f32 bloom_strength, bloom_threshold, exposure;
 };
 
 struct CameraTuning {
@@ -136,7 +137,7 @@ static const char* build_tag() { return APO_GIT_HASH " " APO_BUILD_CONFIG; }
 // Fallbacks only so the first frame is sane if a tuning file is missing; the real values live
 // in tuning/*.cfg and a warning is logged for any key a file does not set.
 static void set_fallback_tuning(GameState* s) {
-    s->scene = {35, 50, 1.0f, 0.35f, 1.0f, 1.2f, 1.12f};
+    s->scene = {35, 50, 1.0f, 0.35f, 1.0f, 1.2f, 1.12f, 0.08f, 1.0f, 1.0f};
     s->cam = {120, 0.05f, 2.0f, 0.022f, 8, 3, 12, 180, 89};
     MoveTuning& m = s->move;
     m = {};
@@ -261,6 +262,9 @@ static void on_tuning(GameMemory* memory, const char* file, const char* text, u6
             {"checker", &d->checker},
             {"atmosphere", &d->atmosphere},
             {"atmosphere_scale", &d->atmosphere_scale},
+            {"bloom_strength", &d->bloom_strength},
+            {"bloom_threshold", &d->bloom_threshold},
+            {"exposure", &d->exposure},
         };
         apply_tuning(s, file, text, len, b, ARRAY_COUNT(b));
     } else if (strcmp(file, "camera.cfg") == 0) {
@@ -645,6 +649,9 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
     out->sun_color = V3(1.0f, 0.95f, 0.85f) * sc.sun_intensity;
     out->ambient_color = V3(0.35f, 0.42f, 0.6f) * sc.ambient_intensity;
     out->clear_color = V3(0.015f, 0.018f, 0.035f);
+    out->bloom_strength = sc.bloom_strength;
+    out->bloom_threshold = sc.bloom_threshold;
+    out->exposure = sc.exposure;
 
     out->mesh_count = 0;
     for (u32 i = 0; i < s->map.count && out->mesh_count < RENDER_MAX_MESHES; ++i) {

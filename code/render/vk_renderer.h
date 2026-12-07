@@ -11,7 +11,8 @@
 #define MAX_FRAMES_IN_FLIGHT 2
 #define MAX_SWAPCHAIN_IMAGES 8
 #define MAX_TEXTURES 1024
-#define SHADER_COUNT 10
+#define SHADER_COUNT 14
+#define BLOOM_LEVELS 6
 
 struct FrameResources {
     VkCommandPool pool;
@@ -85,6 +86,12 @@ struct Renderer {
     VkPipeline atmo_pipeline;  // additive atmosphere shells around planets
     VkPipeline shadow_pipeline;  // depth-only sun shadow map pass
     GpuImage shadow_map;
+    // HDR scene target and bloom chain (recreated with the swapchain).
+    VkFormat hdr_format;
+    GpuImage hdr;
+    GpuImage bloom[BLOOM_LEVELS];
+    u32 bloom_count;
+    VkPipeline bloom_down_pipeline, bloom_up_pipeline, composite_pipeline;
     VkSampler shadow_sampler;
     wchar_t shader_dir[MAX_PATH];
     u64 shader_times[SHADER_COUNT];
