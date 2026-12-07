@@ -26,20 +26,23 @@ play.bat               :: runs whichever of debug / release was built last
 
 Every build also runs the headless test suite (`apoapsis.exe --test`), and every normal launch runs the same suite on a background thread while you play, with the result shown in the top-left overlay and in `logs\apoapsis.log`.
 
-## Controls (M0 test scene)
+## Controls
 
 | Input | Action |
 | --- | --- |
-| Click in the window | capture the mouse (Esc releases it) |
-| Mouse / right stick | look |
-| WASD / left stick | fly |
-| Space, Ctrl / triggers | up, down |
-| Shift / left stick click | fly faster |
+| Mouse / right stick | look (the game captures the mouse on start; Esc releases it, click to recapture) |
+| WASD / left stick | move |
+| Space, mouse wheel / A | jump (the wheel is for bunny hopping) |
+| Ctrl or C / B | crouch; at speed it is a slide; in the air it tucks your feet up (crouch-jump) |
+| R / Y | respawn |
+| M | switch map: flat test map (M1) / planetoids with gravity fields (M2) |
+| N | noclip fly camera (N again drops you where you are) |
+| F4 | debug overlay: contacts, ground normal, velocity, gravity |
+| F7, F9, Shift+F9 | save the current run as `replays\last.rep`, instant replay of the current run, play the saved one |
 | F11 or Alt+Enter | borderless fullscreen |
-| F2 | tearing (ULTRA pacing) / tearless (LATENT SYNC); both uncapped, also `tearless` in `tuning/engine.cfg` |
+| F2 | present mode |
 | F5, F6 | pause the simulation, step one tick (1 ms) |
 | F8 | load test: adds 60 ms per frame to show the tick loop never spirals |
-
 The simulation runs fixed 1 ms ticks (1000 Hz). `tuning/engine.cfg` sets the rate and how much simulated time one slow frame may catch up (50 ms); both apply live.
 
 ## Latency

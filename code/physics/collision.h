@@ -11,7 +11,7 @@
 
 #include "core/core_math.h"
 
-#define COLL_MAX_TRIS 16384
+#define COLL_MAX_TRIS 32768
 #define COLL_MAX_CANDIDATES 2048
 
 struct CollTri {

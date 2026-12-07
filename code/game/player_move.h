@@ -8,6 +8,7 @@
 // headless tests drive it directly. Velocity is always stored in world space.
 
 #include "physics/collision.h"
+#include "physics/gravity.h"
 
 // Tuning, loaded from tuning/movement.cfg. All f32 so the cfg binder can fill it; flags are
 // 0 or 1. Recorded verbatim into replays, so a replay plays with the values it was made with.
@@ -33,6 +34,10 @@ struct MoveTuning {
     f32 auto_hop;            // 1: holding jump re-jumps on landing (accessibility; off by default)
     f32 wheel_jump;          // 1: mouse wheel counts as a jump press (for bunny hopping)
     f32 void_height;         // falling below this height respawns
+    // Added in M2.
+    f32 snap_full_speed;     // ground snap reaches its full distance up to this speed...
+    f32 snap_zero_speed;     // ...and none from this speed on, so you launch off crests
+    f32 void_time_s;         // seconds outside every gravity field before respawning
 };
 
 enum PlayerButton : u32 {
@@ -61,13 +66,16 @@ enum PlayerFlag : u32 {
 struct PlayerState {
     vec3 pos;            // capsule bottom (the feet)
     vec3 vel;            // world space, m/s
-    vec3 up;             // physics up (-normalize(gravity))
+    vec3 up;             // physics up (-normalize(gravity)); the capsule stands along it
+    vec3 body_up;        // slews toward up at body_up_slew_rad_per_s; the camera stands on it
+    quat frame;          // view frame, parallel transported as body_up turns (yaw/pitch are relative to it)
     vec3 ground_normal;  // valid while PF_GROUNDED
     f32 yaw, pitch;
     f32 height;          // current capsule height
     f32 eye;             // eye height above the feet (smoothed when crouching on the ground)
     f32 jump_buffer;     // seconds a jump press stays valid
     f32 air_time;        // seconds since last grounded
+    f32 void_time;       // seconds outside every gravity field
     u32 flags;
     u32 jumps;
     u32 ticks;
@@ -87,13 +95,14 @@ struct PlayerDebug {
 
 struct SimWorld {
     const CollWorld* coll;
+    const GravityWorld* grav;  // null: uniform default_gravity along -Y
     vec3 spawn_pos;
     f32 spawn_yaw;
 };
 
 void player_spawn(PlayerState* s, vec3 pos, f32 yaw, const MoveTuning* m);
-void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const CollWorld* w, f32 dt,
-                 PlayerDebug* dbg);
+void player_tick(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const CollWorld* w,
+                 const GravityWorld* grav, f32 dt, PlayerDebug* dbg);
 // player_tick plus respawn (void or BTN_RESPAWN). The replay system steps this.
 void sim_step(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const SimWorld* world, f32 dt,
               PlayerDebug* dbg);
@@ -101,5 +110,5 @@ void sim_step(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const S
 Capsule player_capsule(const PlayerState* s, f32 radius);
 vec3 player_eye(const PlayerState* s);
 f32 player_tangent_speed(const PlayerState* s);
-// Gravity at a point. M1 has one planar field pulling along -Y.
-vec3 gravity_at(vec3 p, const MoveTuning* m);
+// Gravity at a point: the field sample, or default_gravity along -Y when there is no field world.
+GravitySample gravity_at(vec3 p, const MoveTuning* m, const GravityWorld* grav);

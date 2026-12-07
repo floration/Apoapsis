@@ -21,6 +21,7 @@
 #include "render/font_atlas.cpp"
 #include "render/gpu_alloc.cpp"
 #include "render/vk_memory.cpp"
+#include "core/mesh_gen.h"
 #include "render/vk_renderer.cpp"
 
 #include "core/core_tests.cpp"

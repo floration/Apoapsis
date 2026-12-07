@@ -691,6 +691,30 @@ static bool create_cube(Renderer* r) {
            upload_to_buffer(&r->uploader, m->indices.buffer, 0, idx, sizeof(idx));
 }
 
+static MeshVertex g_sphere_vertices[ICOSPHERE_VERTS];
+static u16 g_sphere_indices[ICOSPHERE_VERTS];
+static vec3 g_sphere_positions[ICOSPHERE_VERTS];
+
+static bool create_sphere(Renderer* r) {
+    // The same icosphere game.dll collides with, so planets look exactly like they collide.
+    u32 n = icosphere_build(ICOSPHERE_SUBDIV, g_sphere_positions);
+    for (u32 i = 0; i < n; ++i) {
+        vec3 p = g_sphere_positions[i];
+        g_sphere_vertices[i] = {p.x, p.y, p.z, p.x, p.y, p.z};
+        g_sphere_indices[i] = (u16)i;
+    }
+    MeshGpu* m = &r->meshes[MESH_SPHERE];
+    u64 vsize = (u64)n * sizeof(MeshVertex), isize = (u64)n * sizeof(u16);
+    if (!gpu_create_buffer(&r->mem, vsize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &m->vertices) ||
+        !gpu_create_buffer(&r->mem, isize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &m->indices))
+        return false;
+    m->index_count = n;
+    return upload_to_buffer(&r->uploader, m->vertices.buffer, 0, g_sphere_vertices, vsize) &&
+           upload_to_buffer(&r->uploader, m->indices.buffer, 0, g_sphere_indices, isize);
+}
+
 bool renderer_upload_font(Renderer* r, const FontAtlas* font) {
     if (!gpu_create_image(&r->mem, font->width, font->height, VK_FORMAT_R8_UNORM,
                           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SAMPLE_COUNT_1_BIT,
@@ -749,7 +773,7 @@ bool renderer_init(Renderer* r, Arena* permanent, HINSTANCE instance, HWND hwnd,
     RECT rc;
     GetClientRect(hwnd, &rc);
     create_swapchain(r, (u32)(rc.right - rc.left), (u32)(rc.bottom - rc.top));
-    if (!create_descriptors(r) || !create_frames(r) || !create_cube(r)) return false;
+    if (!create_descriptors(r) || !create_frames(r) || !create_cube(r) || !create_sphere(r)) return false;
     if (!build_pipelines(r)) return false;
     read_shader_times(r, r->shader_times);
     return true;
