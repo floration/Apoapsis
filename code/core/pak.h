@@ -29,6 +29,7 @@ struct PakEntry {
 #define PAK_LEVEL_SUBMESHES "submeshes" // PakSubmesh[] (one per glTF primitive)
 #define PAK_LEVEL_GRAVITY "gravity"     // PakGravity[]
 #define PAK_LEVEL_SPAWN "spawn"         // PakSpawn
+#define PAK_LEVEL_KINEMATIC "kinematic" // PakKinematic[] (moving boxes)
 
 struct PakVertex {
     f32 pos[3];
@@ -53,6 +54,18 @@ struct PakGravity {
     f32 radius;     // reach
     f32 strength;
     f32 blend;
+};
+
+struct PakKinematic {
+    u32 motion;     // KinMotion: 0 slide, 1 spin
+    f32 center[3];
+    f32 rot[4];
+    f32 half[3];    // box half extents
+    f32 axis[3];    // unit
+    f32 amplitude;  // slide: metres each way
+    f32 period;     // slide: seconds per back-and-forth
+    f32 rate;       // spin: radians per second
+    f32 color[4];
 };
 
 struct PakSpawn {

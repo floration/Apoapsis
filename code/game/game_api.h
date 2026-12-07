@@ -10,7 +10,7 @@
 #include "core/core_math.h"
 #include "core/core_types.h"
 
-#define GAME_API_VERSION 9u
+#define GAME_API_VERSION 10u
 
 // ---------------------------------------------------------------------------------------------
 // Input, sampled once per fixed tick.
@@ -182,6 +182,9 @@ struct EngineApi {
     // Uploads a static mesh (6 floats per vertex: position, normal; u32 triangle indices) and returns
     // its id for DrawMesh::mesh, or MESH_INVALID. Calling again with the same key replaces it.
     u32 (*create_mesh)(const char* key, const f32* vertices, u32 vertex_count, const u32* indices, u32 index_count);
+    // Last-write time of an asset (same paths as read_asset), 0 if missing. The engine re-bakes
+    // assets_src\levels\*.glb in the background when they change, so polling this sees new levels.
+    u64 (*asset_time)(const char* path);
 };
 
 #define MESH_INVALID 0xFFFFFFFFu

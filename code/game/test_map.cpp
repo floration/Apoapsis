@@ -384,7 +384,30 @@ bool level_build(const u8* pak, u64 size, TestMap* m, CollWorld* w, char* why, u
                          V3(verts[c].pos[0], verts[c].pos[1], verts[c].pos[2]));
         }
     }
-    gravity_clear(&m->gravity);
+    u32 kbytes = 0;
+    const PakKinematic* kin = (const PakKinematic*)pak_find(pak, size, PAK_LEVEL_KINEMATIC, &kbytes);
+    for (u32 i = 0; kin && i < kbytes / sizeof(PakKinematic) && m->kin.count < KIN_MAX_BODIES && m->count < MAP_MAX_BOXES; ++i) {
+        const PakKinematic* pk = &kin[i];
+        i32 ki = (i32)m->kin.count++;
+        KinBody* k = &m->kin.b[ki];
+        *k = {};
+        k->motion = pk->motion;
+        k->center0 = V3(pk->center[0], pk->center[1], pk->center[2]);
+        k->rot0 = quat_normalize({pk->rot[0], pk->rot[1], pk->rot[2], pk->rot[3]});
+        k->half = V3(pk->half[0], pk->half[1], pk->half[2]);
+        k->axis = normalize_or(V3(pk->axis[0], pk->axis[1], pk->axis[2]), V3(0, 1, 0));
+        k->amplitude = pk->amplitude;
+        k->period = pk->period;
+        k->rate = pk->rate;
+        k->pos = k->prev_pos = k->center0;
+        k->rot = k->prev_rot = k->rot0;
+        k->first_tri = w->count;
+        w->current_body = ki;
+        coll_add_box(w, k->center0, k->half, k->rot0);
+        w->current_body = -1;
+        add_box(m, k->center0, k->half, k->rot0, V3(pk->color[0], pk->color[1], pk->color[2]), pk->color[3]);
+        m->boxes[m->count - 1].kin = ki;
+    }    gravity_clear(&m->gravity);
     for (u32 i = 0; grav && i < gbytes / sizeof(PakGravity); ++i) {
         const PakGravity* g = &grav[i];
         GravityField* f = gravity_add(&m->gravity, g->shape, V3(g->center[0], g->center[1], g->center[2]), g->radius, g->strength, g->priority);

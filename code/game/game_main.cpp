@@ -25,7 +25,7 @@
 #endif
 
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 8u
+#define GAME_STATE_LAYOUT 9u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {
@@ -111,6 +111,9 @@ struct GameState {
     f32 step_dist;
     u32 step_count;
     f32 wind_gain, slide_gain;
+
+    u64 level_time;        // asset_time of the loaded level, to reload it when it is re-baked
+    f32 level_poll;
 
     // Replays: `rec` always records the current run; `play` is what is being played back.
     Replay rec;
@@ -235,6 +238,7 @@ static bool load_level(GameState* s, const char* path) {
     u32 vbytes = 0, ibytes = 0;
     const PakVertex* verts = (const PakVertex*)pak_find(buf, size, PAK_LEVEL_VERTICES, &vbytes);
     const u32* idx = (const u32*)pak_find(buf, size, PAK_LEVEL_INDICES, &ibytes);
+    s->level_time = g_engine->asset_time ? g_engine->asset_time(path) : 0;
     s->map.level_mesh = g_engine->create_mesh ? g_engine->create_mesh(path, (const f32*)verts, vbytes / sizeof(PakVertex), idx, ibytes / 4)
                                               : MESH_INVALID;
     if (s->map.level_mesh == MESH_INVALID) LOGW("level %s: the render mesh could not be created", path);
@@ -247,6 +251,7 @@ static void build_world(GameState* s) {
         s->map_id = MAP_PLANETS;
     }
     if (s->map_id != MAP_ORBIT) map_build(s->map_id, &s->map, &s->world);
+    coll_build_bvh(&s->world);
     s->sim.coll = &s->world;
     s->sim.grav = s->map.has_gravity ? &s->map.gravity : nullptr;
     s->sim.kin = s->map.kin.count ? &s->map.kin : nullptr;
@@ -793,8 +798,27 @@ static void add_test_sounds(GameState* s, f32 alpha, RenderFrame* out) {
     }
 }
 
+// Live level editing: when the level's .pak changes on disk (re-exported from Blender and
+// re-baked), reload it in place. The player keeps position and velocity.
+static void poll_level_reload(GameState* s, f32 frame_dt) {
+    if (s->map_id != MAP_ORBIT || !g_engine->asset_time || s->mode == MODE_REPLAY) return;
+    s->level_poll += frame_dt;
+    if (s->level_poll < 0.25f) return;
+    s->level_poll = 0.0f;
+    u64 t = g_engine->asset_time("levels/orbit.pak");
+    if (!t || t == s->level_time) return;
+    PlayerState keep = s->player;
+    build_world(s);
+    s->player = keep;
+    s->player.ground_body = -1;
+    s->player.flags &= ~PF_GROUNDED;
+    if (s->mode == MODE_PLAY) start_recording(s);
+    LOGI("level reloaded (re-baked on disk)");
+}
+
 static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
     GameState* s = get_state(memory);
+    poll_level_reload(s, in->frame_dt);
     const EngineApi* e = g_engine;
     f32 a = in->alpha;
     const PlayerState& p = s->player;

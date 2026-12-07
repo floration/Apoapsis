@@ -354,6 +354,67 @@ static u64 api_read_asset(const char* path, void* dst, u64 capacity) {
     return total;
 }
 
+static u64 api_asset_time(const char* path) {
+    if (!path || !path[0] || strlen(path) > 120 || strstr(path, "..") || strchr(path, ':')) return 0;
+    wchar_t full[MAX_PATH];
+    wsprintfW(full, L"%s\\%S", g_asset_dir, path);
+    for (wchar_t* c = full; *c; ++c)
+        if (*c == L'/') *c = L'\\';
+    u64 t = 0;
+    return win32_file_time(full, &t) ? t : 0;
+}
+
+// Live level editing: when a .glb in assets_src\levels is newer than its .pak, run bake.exe in the
+// background (no window). The game sees the new .pak through asset_time and reloads the level.
+struct AutoBake {
+    wchar_t src_dir[MAX_PATH], dst_dir[MAX_PATH], baker[MAX_PATH];
+    HANDLE process;
+    f64 started;
+};
+static AutoBake g_autobake;
+
+static void autobake_poll(f64 now) {
+    AutoBake* b = &g_autobake;
+    if (b->process) {
+        if (WaitForSingleObject(b->process, 0) != WAIT_OBJECT_0) return;
+        DWORD code = 1;
+        GetExitCodeProcess(b->process, &code);
+        CloseHandle(b->process);
+        b->process = nullptr;
+        if (code == 0) LOGI("auto-bake: levels re-baked in %.0f ms", (now - b->started) * 1000.0);
+        else LOGW("auto-bake: bake.exe reported problems (exit %lu); run build.bat assets to see them", code);
+        return;
+    }
+    if (!win32_file_exists(b->baker)) return;
+    wchar_t pattern[MAX_PATH];
+    wsprintfW(pattern, L"%s\\*.glb", b->src_dir);
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE) return;
+    bool stale = false;
+    do {
+        wchar_t src[MAX_PATH], dst[MAX_PATH];
+        wsprintfW(src, L"%s\\%s", b->src_dir, fd.cFileName);
+        wsprintfW(dst, L"%s\\%s", b->dst_dir, fd.cFileName);
+        lstrcpyW(dst + lstrlenW(dst) - 4, L".pak");
+        u64 ts = 0, td = 0;
+        if (win32_file_time(src, &ts) && (!win32_file_time(dst, &td) || ts > td)) stale = true;
+    } while (!stale && FindNextFileW(find, &fd));
+    FindClose(find);
+    if (!stale) return;
+    wchar_t cmd[3 * MAX_PATH + 16];
+    wsprintfW(cmd, L"\"%s\" \"%s\" \"%s\"", b->baker, b->src_dir, b->dst_dir);
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+    CreateDirectoryW(b->dst_dir, nullptr);
+    if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        b->process = pi.hProcess;
+        b->started = now;
+        LOGI("auto-bake: a level changed in assets_src\\levels; baking");
+    }
+}
+
 static u32 api_create_mesh(const char* key, const f32* vertices, u32 vertex_count, const u32* indices, u32 index_count) {
     return g_renderer ? renderer_create_mesh(g_renderer, key, vertices, vertex_count, indices, index_count) : MESH_INVALID;
 }
@@ -665,6 +726,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     engine.read_file = api_read_file;
     engine.read_asset = api_read_asset;
     engine.create_mesh = api_create_mesh;
+    engine.asset_time = api_asset_time;
+    wsprintfW(g_autobake.src_dir, L"%s\\assets_src\\levels", paths.root);
+    wsprintfW(g_autobake.dst_dir, L"%s\\assets\\levels", paths.root);
+    wsprintfW(g_autobake.baker, L"%s\\bake.exe", paths.exe_dir);
     wsprintfW(g_asset_dir, L"%s\\assets", paths.root);
     g_renderer = renderer;
     wsprintfW(g_replay_dir, L"%s\\replays", paths.root);
@@ -895,6 +960,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
                 tuning_watch_poll(&tuning, &scratch, true, forward_tuning, &forward);
             }
             tuning_watch_poll(&tuning, &scratch, false, forward_tuning, &forward);
+            autobake_poll(now);
             renderer_check_shader_reload(renderer);
         }
     }
