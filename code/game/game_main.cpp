@@ -617,6 +617,59 @@ static const char* state_name(const PlayerState* p) {
     return c ? "AIR (crouched)" : "AIR";
 }
 
+// Placeholder 3D sounds so the HRTF and Doppler can be heard (M3 audio):
+//   - a buzzing "comet" orbiting 12 m around a point 28 m ahead of spawn at 40 m/s: stand
+//     outside its orbit and its pitch rises as it comes toward you and drops as it leaves;
+//   - a beeping beacon to the right of spawn, still, for judging direction (turn, flip gravity);
+//   - a hum on every moving platform, carrying its velocity.
+static void add_emitter(RenderFrame* out, u32 id, u32 sound, vec3 pos, vec3 vel, f32 gain) {
+    if (out->emitter_count >= RENDER_MAX_EMITTERS) return;
+    SoundEmitter* e = &out->emitters[out->emitter_count++];
+    e->id = id;
+    e->sound = sound;
+    e->pos = pos;
+    e->vel = vel;
+    e->gain = gain;
+    e->pitch = 1.0f;
+}
+
+static void add_marker(RenderFrame* out, vec3 pos, f32 radius, vec3 color) {
+    if (out->mesh_count >= RENDER_MAX_MESHES) return;
+    DrawMesh* d = &out->meshes[out->mesh_count++];
+    d->mesh = MESH_SPHERE;
+    d->model = mat4_trs(pos, quat_identity(), V3(radius, radius, radius));
+    d->color = V4(color, 0.0f);
+}
+
+static void add_test_sounds(GameState* s, f32 alpha, RenderFrame* out) {
+    const PlayerState& p = s->player;
+    out->listener_vel = s->mode == MODE_NOCLIP ? s->fly_vel : p.vel;
+
+    f64 t = ((f64)s->ticks + (f64)alpha) * (f64)s->tick_dt;
+    vec3 fwd = V3(-std::sin(s->map.spawn_yaw), 0, -std::cos(s->map.spawn_yaw));
+    vec3 right = V3(std::cos(s->map.spawn_yaw), 0, -std::sin(s->map.spawn_yaw));
+    vec3 up = V3(0, 1, 0);
+
+    const f32 radius = 12.0f, speed = 40.0f;
+    f32 w = speed / radius;
+    f32 ang = (f32)std::fmod((f64)w * t, 6.283185307179586);
+    vec3 center = s->map.spawn_pos + fwd * 28.0f + up * 6.0f;
+    vec3 radial = right * std::cos(ang) + fwd * std::sin(ang);
+    vec3 tangent = right * -std::sin(ang) + fwd * std::cos(ang);
+    vec3 comet = center + radial * radius;
+    add_emitter(out, 1, SOUND_WHINE, comet, tangent * speed, 1.0f);
+    add_marker(out, comet, 0.45f, V3(1.0f, 0.45f, 0.15f));
+
+    vec3 beacon = s->map.spawn_pos + right * 7.0f + fwd * 3.0f + up * 1.5f;
+    add_emitter(out, 2, SOUND_BEACON, beacon, V3(0, 0, 0), 0.8f);
+    add_marker(out, beacon, 0.25f, V3(0.3f, 1.0f, 0.5f));
+
+    for (u32 i = 0; i < s->map.kin.count; ++i) {
+        const KinBody* k = &s->map.kin.b[i];
+        add_emitter(out, 100 + i, SOUND_HUM, k->pos, k->lin_vel, 0.7f);
+    }
+}
+
 static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
     GameState* s = get_state(memory);
     const EngineApi* e = g_engine;
@@ -674,6 +727,8 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
             atmo->color = V4(tint, sc.atmosphere);
         }
     }
+
+    add_test_sounds(s, a, out);
 
     // Debug overlay: contacts and normals of the last tick, ground normal, velocity.
     if (s->overlay) {

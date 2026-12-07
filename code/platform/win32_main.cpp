@@ -4,7 +4,7 @@
 //   1. Pump Win32 messages (Raw Input, keys) into the input accumulator.
 //   2. Run fixed ticks (1000 Hz by default, tuning/engine.cfg); each tick samples input once and calls game.dll.
 //   3. Render the scene interpolated between the last two tick states.
-//   4. (Audio arrives in a later milestone.)
+//   4. Hand this frame's listener and sound emitters to the audio mixer thread (code/audio).
 //   5. Present, then check for a new game.dll, changed tuning files and changed shaders.
 //
 // Every launch also runs the headless test suite on a background thread and shows the result
@@ -23,11 +23,13 @@
 #include "render/vk_memory.cpp"
 #include "core/mesh_gen.h"
 #include "render/vk_renderer.cpp"
+#include "audio/audio.cpp"
 
 #include "core/core_tests.cpp"
 #include "platform/platform_tests.cpp"
 #include "render/render_tests.cpp"
 #include "game/game_tests.cpp"
+#include "audio/audio_tests.cpp"
 
 #include "platform/fixed_clock.h"
 
@@ -45,6 +47,7 @@ struct EngineTuning {
     bool changed;
 };
 static EngineTuning g_engine_tuning = {1000.0f, 50.0f, 0.0f, 100.0f, 0.0f, false};
+static Audio* g_audio;  // null when there is no audio (the mixer thread retries a missing device itself)
 
 static u32 max_ticks_for(const EngineTuning& t) {
     f64 n = (f64)t.max_catchup_ms * 0.001 * (f64)t.tick_hz;
@@ -221,6 +224,7 @@ static const TestGroup g_test_groups[] = {
     {g_platform_tests, ARRAY_COUNT(g_platform_tests)},
     {g_render_tests, ARRAY_COUNT(g_render_tests)},
     {g_game_tests, ARRAY_COUNT(g_game_tests)},
+    {g_audio_tests, ARRAY_COUNT(g_audio_tests)},
 };
 
 struct TestRun {
@@ -419,6 +423,25 @@ static void forward_tuning(void* user, const char* file, const char* text, u64 l
              max_ticks_for(t));
         return;  // engine-only file
     }
+    if (strcmp(file, "audio.cfg") == 0) {
+        AudioTuning t = audio_default_tuning();
+        CfgBinding b[] = {{"master_volume", &t.master_volume},
+                          {"speed_of_sound", &t.speed_of_sound},
+                          {"doppler_scale", &t.doppler_scale},
+                          {"rolloff_ref_m", &t.rolloff_ref_m},
+                          {"max_distance_m", &t.max_distance_m}};
+        CfgApplyResult r = cfg_apply(text, length, b, ARRAY_COUNT(b));
+        if (r.first_problem[0]) LOGW("tuning audio.cfg: %s", r.first_problem);
+        t.master_volume = clampf(t.master_volume, 0.0f, 2.0f);
+        t.speed_of_sound = clampf(t.speed_of_sound, 10.0f, 5000.0f);
+        t.doppler_scale = clampf(t.doppler_scale, 0.0f, 10.0f);
+        t.rolloff_ref_m = clampf(t.rolloff_ref_m, 0.1f, 100.0f);
+        t.max_distance_m = clampf(t.max_distance_m, 1.0f, 10000.0f);
+        audio_set_tuning(g_audio, &t);
+        LOGI("tuning audio.cfg: volume %.2f, speed of sound %.0f m/s, doppler x%.2f, rolloff from %.1f m", t.master_volume,
+             t.speed_of_sound, t.doppler_scale, t.rolloff_ref_m);
+        return;  // engine-only file
+    }
     if (f->game->dll) f->game->exports.on_tuning(f->memory, file, text, length);
 }
 
@@ -584,6 +607,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     }
 
     window.resized = false;  // the swapchain was just created at the current size
+    g_audio = audio_init(&permanent);
     dd_init(&g_dd, &permanent, MAX_LINE_VERTICES, MAX_TEXT_VERTICES);
     FontAtlas font = {};
     u32 font_dpi = window.dpi ? window.dpi : 96;
@@ -773,6 +797,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
         if (game.dll)
             render_frame->camera_rot = quat_normalize(render_frame->camera_basis * quat_axis_angle(V3(0, 1, 0), yaw) *
                                                       quat_axis_angle(V3(1, 0, 0), pitch));
+        // 3. Audio: the listener is the camera with its full late-latched orientation, so when
+        //    gravity turns the player over, left and right and above and below turn with them.
+        if (g_audio) {
+            static AudioScene scene;  // game thread only
+            scene.listener_pos = render_frame->camera_pos;
+            scene.listener_rot = render_frame->camera_rot;
+            scene.listener_vel = render_frame->listener_vel;
+            scene.emitter_count = !game.dll ? 0u
+                                 : render_frame->emitter_count < RENDER_MAX_EMITTERS ? render_frame->emitter_count
+                                                                                      : RENDER_MAX_EMITTERS;
+            memcpy(scene.emitters, render_frame->emitters, sizeof(SoundEmitter) * scene.emitter_count);
+            audio_submit(g_audio, &scene);
+        }
         if (drawing && pending_motion_since) {
             perf_motion(&perf, (f64)(latch_qpc.QuadPart - pending_motion_since) * 1000.0 / (f64)g_qpc_freq.QuadPart);
             pending_motion_since = 0;
@@ -806,6 +843,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
                  g_dd.line_count, g_dd.text_count, g_dd.dropped ? " (debug draw OVERFLOW)" : "",
                  perf.motion_frames ? perf.motion_sum_ms / perf.motion_frames : 0.0, perf.motion_max_ms, perf.motion_frames,
                  perf.frames ? perf.submit_sum_ms / perf.frames : 0.0);
+            char audio_line[160];
+            audio_status(g_audio, audio_line, sizeof(audio_line));
+            LOGI("%s", audio_line);
             perf_reset(&perf, now, clock.dropped_ticks);
             g_pacer.max_read_to_submit = g_pacer.max_submit_to_done = 0.0;
         }
@@ -825,6 +865,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     LOGI("Shutting down (window closed after %.1f s, %llu frames, %llu ticks)", now_seconds() - session_start,
          (unsigned long long)frame_count, (unsigned long long)tick_index);
     raw_mouse_stop(&raw_mouse);
+    audio_shutdown(g_audio);
+    g_audio = nullptr;
     scanline_close(&g_pacer.clock);
     if (g_wait_timer) CloseHandle(g_wait_timer);
     window.raw_mouse = nullptr;

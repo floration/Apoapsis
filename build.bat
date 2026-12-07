@@ -101,7 +101,7 @@ if /I "%TARGET%"=="game" goto done
 
 rem ---- apoapsis.exe ----------------------------------------------------------------------
 :exe
-cl %CFLAGS% "%ROOT%\code\platform\win32_main.cpp" /Fe"%OUT%\apoapsis.exe" /Fo"%OUT%\apoapsis.obj" /Fd"%OUT%\apoapsis_cl.pdb" /link %LFLAGS% /SUBSYSTEM:WINDOWS /PDB:"%OUT%\apoapsis.pdb" user32.lib gdi32.lib winmm.lib advapi32.lib dbghelp.lib "%VULKAN_SDK%\Lib\vulkan-1.lib"
+cl %CFLAGS% "%ROOT%\code\platform\win32_main.cpp" /Fe"%OUT%\apoapsis.exe" /Fo"%OUT%\apoapsis.obj" /Fd"%OUT%\apoapsis_cl.pdb" /link %LFLAGS% /SUBSYSTEM:WINDOWS /PDB:"%OUT%\apoapsis.pdb" user32.lib gdi32.lib winmm.lib advapi32.lib dbghelp.lib xaudio2.lib ole32.lib avrt.lib "%VULKAN_SDK%\Lib\vulkan-1.lib"
 if errorlevel 1 goto failed
 echo [build] apoapsis.exe ok
 

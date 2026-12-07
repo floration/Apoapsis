@@ -78,6 +78,29 @@ struct DrawMesh {
 
 #define RENDER_MAX_MESHES 256
 
+// Placeholder sounds, synthesized by the engine at start (real assets arrive with the baker).
+enum SoundId : u32 {
+    SOUND_HUM = 0,  // low machine hum (moving platforms)
+    SOUND_WHINE,    // bright buzzy tone; pitch changes make Doppler easy to hear
+    SOUND_BEACON,   // short beeps twice a second, for judging direction
+    SOUND_COUNT,
+};
+
+// A looping 3D sound. The engine renders each one through the owner's nanohrtf HRTF, relative to
+// the camera's full orientation (so "up" follows gravity), and Doppler-shifts it from the
+// emitter's and listener's velocities. `id` must stay the same from frame to frame for the same
+// emitter; an id that disappears fades out.
+struct SoundEmitter {
+    u32 id;     // nonzero, stable
+    u32 sound;  // SoundId
+    vec3 pos;
+    vec3 vel;   // m/s, for Doppler
+    f32 gain;   // linear, at the reference distance (audio.cfg rolloff_ref_m)
+    f32 pitch;  // playback rate multiplier, 1 = as synthesized
+};
+
+#define RENDER_MAX_EMITTERS 32
+
 struct RenderFrame {
     vec3 camera_pos;
     // The camera's orientation is camera_basis * yaw about local +Y * pitch about local +X; the
@@ -101,6 +124,10 @@ struct RenderFrame {
     f32 exposure;         // multiplier before the tonemap (0 means 1)
     u32 mesh_count;
     DrawMesh meshes[RENDER_MAX_MESHES];
+    // Audio: the listener is camera_pos / camera_rot (after the late latch); this is its velocity.
+    vec3 listener_vel;
+    u32 emitter_count;
+    SoundEmitter emitters[RENDER_MAX_EMITTERS];
 };
 
 struct FrameInput {
