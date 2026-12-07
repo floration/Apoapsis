@@ -25,7 +25,12 @@ function Generate {
     $out = & $blender -b --factory-startup --python $gen -- $glb 2>&1
     $out | Where-Object { $_ -match '^exported|Error|Traceback|File "' } | ForEach-Object { "  $_" }
     if (-not ($out -match '^exported')) { throw "generator failed" }
-    & $bake (Join-Path $root "assets_src\levels") (Join-Path $root "assets\levels") | Where-Object { $_ -match $Name } | ForEach-Object { "  $_" }
+    # Bake just this level (from its own temp folder), so several levels can build in parallel.
+    $one = Join-Path $env:TEMP "apo_bake_$Name"
+    New-Item -ItemType Directory -Force $one | Out-Null
+    Copy-Item -Force $glb $one
+    Copy-Item -Force (Join-Path $root "assets_src\levels\levels.txt") $one  # warps resolve level names against it
+    & $bake $one (Join-Path $root "assets\levels") | Where-Object { $_ -match $Name } | ForEach-Object { "  $_" }
 }
 
 Write-Output "[$Name] generate + bake"

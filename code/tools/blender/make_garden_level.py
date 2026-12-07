@@ -284,6 +284,10 @@ ent("WalkerOrchard", "walker", Vector(ORCHARD) + Vector((-3.0, -3.5, OH + 0.6)))
 ent("WalkerVine", "walker", (VINE[0] - VR, VINE[1], VINE[2] + VT + 0.6))
 ent("FlyerGourd", "flyer", waist + Vector((0, 0, wr + 4.0)))
 
+# Speed-challenge goal gate (trials): on top of the Gourd's waist, facing along the peanut.
+goal = ent("Goal", "goal", waist + Vector((0, 0, wr + 1.6)), apo_gold=75.0)
+orient(goal, Vector((1, 0, 0)))
+
 # Launch tuning from the game's own movement code (build/release/level_sim.exe <pak> tune <pad> <field>):
 # each pad gets the robust launch (+/-2 m/s still lands) whose flight is closest to 2.2 s. Directions
 # are in game coordinates (Y up). Re-run the tuner after moving a pad or a planet.

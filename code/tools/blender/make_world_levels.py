@@ -70,8 +70,8 @@ LEVELS = {
     "foundry2": dict(mats=FOUNDRY, bodies=[
         S(kind="box", name="Dock", half=(6, 10, 2), shards=4,
           extra=sliders(((0, 4, 0.6), (1.5, 1.5, 0.3), (1, 0, 0), 4.0, 4.0))),
-        S(kind="box", name="Belt", half=(10, 4, 0.6), heading=20, mat="rust", shards=8, walkers=2),
-        S(kind="log", name="Chute", r=2.5, length=30, axis=(0, 1, 0.3), heading=-20, climb=15, shards=8, hazards=2),
+        S(kind="box", name="Belt", half=(10, 4, 2.0), heading=20, mat="rust", shards=8, walkers=2),
+        S(kind="log", name="Chute", r=3.0, length=26, axis=(1, 0, 0), heading=-20, climb=20, shards=8, hazards=2),
         S(kind="ring", name="Flywheel", major=12, minor=2.5, axis=(1, 0, 0), heading=0, mat="hot", shards=10, flyers=1),
         S(kind="sphere", name="Hopper", r=6.0, heading=60, walkers=2, home=True),
     ], cores=[(1, "bottom"), (3, "far"), (4, "far")]),
@@ -99,10 +99,10 @@ LEVELS = {
     ], cores=[(1, "bottom"), (2, "far"), (3, "far")]),
     "icering2": dict(mats=ICE, bodies=[
         S(kind="box", name="FloeA", half=(7, 7, 0.8), mat="snow", shards=6),
-        S(kind="box", name="FloeB", half=(9, 5, 0.8), yaw=30, heading=15, shards=6, walkers=1),
-        S(kind="box", name="FloeC", half=(6, 10, 0.8), yaw=-20, heading=-25, climb=10, mat="snow", shards=6, hazards=2),
-        S(kind="box", name="FloeD", half=(8, 8, 0.8), heading=10, climb=-10, shards=6, walkers=2),
-        S(kind="sphere", name="Berg", r=6.0, heading=40, mat="deep", flyers=1, home=True),
+        S(kind="box", name="FloeB", gap=12.0, half=(9, 5, 0.8), yaw=30, heading=15, shards=6, walkers=1),
+        S(kind="box", name="FloeC", gap=4.0, half=(6, 10, 0.8), yaw=-20, heading=-25, climb=30, mat="snow", shards=6, hazards=2),
+        S(kind="box", name="FloeD", gap=12.0, half=(8, 8, 0.8), heading=10, climb=-10, shards=6, walkers=2),
+        S(kind="sphere", name="Berg", gap=4.0, r=6.0, heading=40, climb=30, mat="deep", flyers=1, home=True),
     ], cores=[(1, "bottom"), (2, "bottom"), (4, "far")]),
     "icering3": dict(mats=ICE, bodies=[
         S(kind="sphere", name="Pole", r=7.0, mat="snow", shards=6),
@@ -186,21 +186,101 @@ LEVELS = {
     ], cores=[(2, "bottom"), (4, "inside"), (6, "top")]),
 }
 
+# Boss arenas, built to the conventions of make_boss_arenas.py (the systems' reference arenas):
+# apo_entity = "boss", apo_boss = kind, apo_radius = the arena size that boss needs.
+import math  # noqa: E402
+
+import bmesh  # noqa: E402
+import bpy  # noqa: E402
+
+
+def _mats(pal):
+    return {k: L.mat(f"{NAME}_{k}", v[0], v[1]) for k, v in pal.items()}
+
+
+def arena_strider():  # World 1: a walker on a small planetoid
+    m = _mats(GARDEN)
+    L.sphere("Dustball", (0, 0, 0), 14.0, m["main"], grav_radius=34.0)
+    L.spawn((0, 0, 14.05))
+    L.ent("ArenaCheckpoint", "checkpoint", (0, 0, 15.05))
+    d = Vector((0, 1, 0.35)).normalized()
+    L.ent("Strider", "boss", d * 16.0, apo_boss="strider")
+    for i, (lat, lon) in enumerate([(-20, 60), (-40, 200), (10, 300)]):
+        base, n = L.surface((0, 0, 0), 14.0, lat, lon)
+        L.tree(f"ArenaTree{i}", base, n, height=4.0)
+
+
+def arena_burrower():  # World 2: a drill worm inside a hollow planet
+    m = _mats(FOUNDRY)
+    for name, r, flip in (("HollowOuter", 16.0, False), ("HollowInner", 15.0, True)):
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=64, ring_count=32, radius=r, location=(0, 0, 0))
+        o = bpy.context.object
+        bm = bmesh.new()
+        bm.from_mesh(o.data)
+        doomed = [f for f in bm.faces if f.calc_center_median().z > r * math.cos(math.radians(14))]
+        bmesh.ops.delete(bm, geom=doomed, context="FACES")
+        if flip:
+            bmesh.ops.reverse_faces(bm, faces=bm.faces[:])
+        bm.to_mesh(o.data)
+        bm.free()
+        L.finish(o, name, m["rust"], smooth=True)
+    L.gravity("HollowOutside", "point", (0, 0, 0), 40.0, 25.0, 4.0)
+    L.gravity("HollowInside", "inverted", (0, 0, 0), 15.5, 25.0, 0.5, priority=1)
+    L.spawn((0, -6, 16.05))
+    L.ent("ArenaCheckpoint", "checkpoint", (0, -6, 15.4 + 1.0))
+    L.ent("Burrower", "boss", (0, 0, 0), apo_boss="burrower", apo_radius=16.0)
+
+
+def arena_lantern():  # World 3: a turret over a ring world
+    m = _mats(ICE)
+    L.ring("IceRing", (0, 0, 0), 14.0, 4.2, m["main"], strength=25.0)
+    bpy.data.objects["IceRingGravity"]["apo_radius"] = 15.0
+    L.spawn((-14, 0, 4.25))
+    L.ent("ArenaCheckpoint", "checkpoint", (-14, 0, 5.25))
+    L.ent("Lantern", "boss", (0, 0, 0), apo_boss="lantern", apo_radius=14.0)
+
+
+def arena_inverter():  # World 4: a ship that flips which planetoid is down
+    m = _mats(GAS)
+    for name, z in (("Upper", 16.0), ("Lower", -16.0)):
+        L.sphere(name, (0, 0, z), 8.0, m["moon"], grav_radius=15.0)
+    L.spawn((0, 0, -16 + 8.05))
+    L.ent("ArenaCheckpoint", "checkpoint", (0, 0, -16 + 9.05))
+    L.ent("Inverter", "boss", (0, 0, 0), apo_boss="inverter", apo_radius=16.0)
+
+
+def arena_admiral():  # World 5: a commander on moving hulls
+    m = _mats(FLEET)
+    L.gravity("FleetGravity", "planar", (0, 0, 0), 0.0, 25.0, 2.0, scale=(70, 70, 40))
+    L.wall("FleetDock", (0, -22, 0), (5, 5, 0.5), m["hull"])
+    L.spawn((0, -22, 0.55))
+    L.ent("ArenaCheckpoint", "checkpoint", (0, -22, 1.55))
+    for i, (y, period) in enumerate(((-10, 7.0), (0, 9.0), (10, 6.0))):
+        L.slider(f"Hull{i}", (0, y, 0), (7, 3, 0.6), m["main"], axis=(1, 0, 0), amplitude=6.0, period=period)
+    L.ent("Admiral", "boss", (0, 10, 0.6), apo_boss="admiral")
+
+
+def arena_heart():  # Finale: the heart of Apoapsis
+    m = _mats(FINALE)
+    L.sphere("CorePlanet", (0, 0, 0), 12.0, m["dark"], grav_radius=40.0)
+    L.spawn((0, -12.05, 0), facing_deg=0)
+    L.ent("ArenaCheckpoint", "checkpoint", (0, 0, 13.05))
+    L.ent("Heart", "boss", (0, 0, 0), apo_boss="heart", apo_radius=12.0)
+
+
 BOSSES = {
-    "gardenboss": ("garden", "sphere", GARDEN, dict(r=9.0)),             # a walker on a small planetoid
-    "foundryboss": ("foundry", "shell", FOUNDRY, dict(r=18.0, opening=50)),  # a drill worm in a hollow planet
-    "iceringboss": ("icering", "ring", ICE, dict(major=20, minor=4.0, axis=(0, 0, 1))),  # a turret on a ring world
-    "gasmoonsboss": ("gasmoons", "peanut", GAS, dict(r=9.0, sep=14.0, axis=(1, 0, 0))),  # gravity that flips
-    "fleetboss": ("fleet", "box", FLEET, dict(half=(8, 22, 4))),           # moving hulls
-    "finaleboss": ("finale", "sphere", FINALE, dict(r=14.0)),
+    "gardenboss": arena_strider,
+    "foundryboss": arena_burrower,
+    "iceringboss": arena_lantern,
+    "gasmoonsboss": arena_inverter,
+    "fleetboss": arena_admiral,
+    "finaleboss": arena_heart,
 }
 
 if NAME in LEVELS:
     C.build(L, LEVELS[NAME], seed=sum(map(ord, NAME)))
 elif NAME in BOSSES:
-    world, kind, pal, params = BOSSES[NAME]
-    mats = {k: L.mat(f"{NAME}_{k}", v[0], v[1]) for k, v in pal.items()}
-    C.boss_arena(L, world, kind, mats, **params)
+    BOSSES[NAME]()
 else:
     raise SystemExit(f"make_world_levels.py: no level named {NAME}")
 L.export()

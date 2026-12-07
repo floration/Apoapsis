@@ -57,4 +57,8 @@ L.ent("CorePollen", "core", L.surface(POLLEN, PLR, -40, 90, 1.6)[0])
 L.shard_ring("ShardPollen", POLLEN, PLR + 1.0, axis=(1, 0, 0), count=8)
 L.pad_on_sphere("PadPollenHome", POLLEN, PLR, HEART, [HEART], lift_deg=10)
 
+# Speed-challenge goal gate on top of the Pollen moon.
+goal = L.ent("Goal", "goal", L.surface(POLLEN, PLR, 90, 0, 1.6)[0], apo_gold=30.0)
+L.orient(goal, Vector((1, 0, 0)))
+
 L.export()

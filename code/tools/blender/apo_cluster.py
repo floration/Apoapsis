@@ -85,6 +85,10 @@ def surface_toward(b, target, lift=0.0, height=0.0):
         # The face the direction leaves through (largest ratio to the half size).
         ratios = [abs(local[i]) / max(h[i], 0.01) for i in range(3)]
         i = ratios.index(max(ratios))
+        if i != 2 and h[2] < 1.5:  # a thin slab: never use its edge, use the top or bottom face
+            i = 2
+            if abs(local[2]) < 1e-3:
+                local[2] = 1e-3
         n_local = Vector((0, 0, 0))
         n_local[i] = 1 if local[i] >= 0 else -1
         p_local = Vector((0, 0, 0))
@@ -92,7 +96,8 @@ def surface_toward(b, target, lift=0.0, height=0.0):
             if j == i:
                 p_local[j] = h[j] * n_local[i]
             else:
-                p_local[j] = max(-h[j] * 0.6, min(h[j] * 0.6, local[j] / max(ratios[i], 1e-6)))
+                k = 0.85 if (i == 2 and h[2] < 1.5) else 0.6  # on a slab, toward its rim
+                p_local[j] = max(-h[j] * k, min(h[j] * k, local[j] / max(ratios[i], 1e-6)))
         n = rot[0] * n_local.x + rot[1] * n_local.y + rot[2] * n_local.z
         p = c + rot[0] * p_local.x + rot[1] * p_local.y + rot[2] * p_local.z
         return p + n * height, n
@@ -152,33 +157,68 @@ def build(L, spec, seed=1):
         head, climb = math.radians(b.get("heading", 0.0)), math.radians(b.get("climb", 0.0))
         dirv = Vector((math.sin(head) * math.cos(climb), math.cos(head) * math.cos(climb), math.sin(climb)))
         gap = b.get("gap", None)
-        dist = _reach(prev) + _reach(b) - 6.0 if gap is None else _size(prev) + _size(b) + gap
+        dist = _reach(prev) + _reach(b) - 8.0 if gap is None else _size(prev) + _size(b) + gap
         dist = max(dist, _size(prev) + _size(b) + 6.0)
         b["center"] = Vector(prev["center"]) + dirv * dist
     for b in bodies:
         make_body(L, b, mats)
-    # Spawn on top of the first body, facing the second.
     b0 = bodies[0]
-    sp, sn = surface_toward(b0, Vector(b0["center"]) + UP * 100, height=0.05)
-    face = (Vector(bodies[1]["center"]) - Vector(b0["center"])) if len(bodies) > 1 else Vector((0, 1, 0))
-    L.spawn(sp, facing_deg=math.degrees(math.atan2(-face.x, face.y)))
-    cp, _ = surface_toward(b0, Vector(b0["center"]) + UP * 100 + Vector((3, 0, 0)), height=1.05)
-    L.ent("CheckpointStart", "checkpoint", cp + Vector((2.5, 0, 0)) * 0)
-    # Pads, checkpoints, shards, enemies.
+    # Pads first, so spawn and checkpoints can keep clear of them.
     for i, b in enumerate(bodies):
         c = Vector(b["center"])
         if i > 0:
             prev = bodies[b.get("from", i - 1)]
             pp, pn = surface_toward(prev, c, lift=0.35)
+            aim = None
+            if b["kind"] == "ring":  # aim at the tube, not the empty middle
+                aim = surface_toward(b, pp)[0]
             L.pad(f"Pad{i - 1}to{i}", pp, pn, [c] if b["kind"] != "peanut" else
                   [c - Vector(b.get("axis", (1, 0, 0))).normalized() * b["sep"] / 2,
-                   c + Vector(b.get("axis", (1, 0, 0))).normalized() * b["sep"] / 2])
-            ap, _ = surface_toward(b, Vector(prev["center"]), lift=0.5, height=1.05)
-            L.ent(f"Checkpoint{i}", "checkpoint", ap)
+                   c + Vector(b.get("axis", (1, 0, 0))).normalized() * b["sep"] / 2], aim=aim)
         if b.get("home") and i > 1:  # a pad back toward the start: to the nearest earlier body but the previous one
             back = min(bodies[:i - 1], key=lambda o: (Vector(o["center"]) - c).length)
             hp, hn = surface_toward(b, Vector(back["center"]), lift=0.2)
-            L.pad(f"Pad{i}Home", hp, hn, [Vector(back["center"])])
+            L.pad(f"Pad{i}Home", hp, hn, [Vector(back["center"])],
+                  aim=surface_toward(back, hp)[0] if back["kind"] == "ring" else None)
+    # Spawn on top of the first body facing the second; checkpoints on each body's arrival side.
+    # Both keep 4 m from every pad (a respawn onto a pad would launch you).
+    pad_spots = [p for _, p, _, _ in L.pads]
+
+    def clear_spot(b, toward, lift, height):
+        """A surface spot near the side facing `toward` that is 4 m from every pad and outside the
+        other bodies' gravity reach (where fields overlap, nobody stands still)."""
+        c = Vector(b["center"])
+        d0 = Vector(toward) - c
+        best = None
+        for lf in (lift, 0.0, 0.8, -0.5):
+            for k in range(16):
+                a = math.radians(22.5 * ((k + 1) // 2) * (1 if k % 2 else -1))
+                d = Vector((d0.x * math.cos(a) - d0.y * math.sin(a), d0.x * math.sin(a) + d0.y * math.cos(a), d0.z))
+                p, n = surface_toward(b, c + d, lift=lf, height=height)
+                pad_clear = min([(p - q).length for q in pad_spots] or [99.0]) - 4.0
+                field_clear = min([(p - Vector(o["center"])).length - _reach(o) for o in bodies if o is not b] or [99.0]) + 1.0
+                score = min(pad_clear, field_clear)
+                if score >= 0:
+                    return p, n
+                if best is None or score > best[2]:
+                    best = (p, n, score)
+        return best[0], best[1]
+
+    sp, sn = clear_spot(b0, Vector(b0["center"]) + UP * 100 + Vector((0, -1, 0)), 0.0, 0.05)
+    face = (Vector(bodies[1]["center"]) - Vector(b0["center"])) if len(bodies) > 1 else Vector((0, 1, 0))
+    L.spawn(sp, facing_deg=math.degrees(math.atan2(-face.x, face.y)))
+    pad_spots.append(sp)
+    cp, _ = clear_spot(b0, Vector(b0["center"]) + UP * 100 + Vector((3, 0, 0)), 0.0, 1.05)
+    L.ent("CheckpointStart", "checkpoint", cp)
+    for i, b in enumerate(bodies):
+        if i == 0:
+            continue
+        prev = bodies[b.get("from", i - 1)]
+        ap, _ = clear_spot(b, Vector(prev["center"]), 0.5, 1.05)
+        L.ent(f"Checkpoint{i}", "checkpoint", ap)
+    # Shards, enemies, hazards, set pieces.
+    for i, b in enumerate(bodies):
+        c = Vector(b["center"])
         for s in range(b.get("shards", 6)):
             t = 2 * math.pi * s / max(1, b.get("shards", 6))
             target = c + Vector((math.cos(t), math.sin(t), 0.25)) * 100
@@ -217,7 +257,30 @@ def build(L, spec, seed=1):
         else:
             p, _ = surface_toward(b, c + Vector(where) * 100, height=1.6)
         L.ent(f"Core{n}", "core", p)
+    add_goal(L, bodies)
     return bodies
+
+
+def add_goal(L, bodies, gold=None):
+    """Speed-challenge goal gate on the last body, on its flank (beside the route's arrival),
+    facing along the surface. Par (gold) estimate: 10 s, plus 2.3 s per launch, plus about a
+    third of a second per metre of body size (crossing each body at running speed)."""
+    last = bodies[-1]
+    c = Vector(last["center"])
+    prev_c = Vector(bodies[-2]["center"]) if len(bodies) > 1 else c + Vector((0, -50, 0))
+    arrive = (c - prev_c).normalized()
+    side = arrive.cross(UP)
+    if side.length < 1e-3:
+        side = Vector((1, 0, 0))
+    p, n = surface_toward(last, c + side.normalized() * 100 + UP * 30, height=1.6)
+    tangent = (arrive - n * arrive.dot(n))
+    if tangent.length < 1e-3:
+        tangent = n.orthogonal()
+    if gold is None:
+        gold = 10.0 + 2.3 * (len(bodies) - 1) + sum(_size(b) for b in bodies) * 0.35
+    g = L.ent("Goal", "goal", p, apo_gold=float(round(gold)))
+    L.orient(g, tangent.normalized())
+    return g
 
 
 def boss_arena(L, world, kind, mats, **params):

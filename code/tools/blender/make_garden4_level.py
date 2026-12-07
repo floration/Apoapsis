@@ -68,4 +68,8 @@ bpy.data.objects["HaloGravity"]["apo_radius"] = HALO_T + 3.0
 L.shard_ring("ShardHalo", CROWN + Vector((0, 0, HALO_T + 1.0)), HALO_R, axis=(0, 0, 1), count=12)
 L.ent("CoreHalo", "core", CROWN + Vector((-HALO_R, 0, -HALO_T - 1.6)))
 
+# Speed-challenge goal gate on the Crown's upper slope, by the summit stump.
+goal = L.ent("Goal", "goal", L.surface(CROWN, CR, 70, -90, 1.6)[0], apo_gold=45.0)
+L.orient(goal, Vector((1, 0, 0)))
+
 L.export()
