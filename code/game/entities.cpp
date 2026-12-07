@@ -3,6 +3,7 @@
 #include "game/entities.h"
 
 void bosses_reset(BossWorld* bw, const Entity* defs, u32 count);  // game/bosses.cpp
+void trial_reset(TrialState* t, const Entity* defs, u32 count);    // game/trials.cpp
 
 #include <cstring>
 
@@ -27,6 +28,7 @@ void gameplay_reset(GameplayState* g, const Entity* defs, u32 count, vec3 spawn_
         if (defs[i].type == ENT_CORE) g->cores_total += 1;
     }
     bosses_reset(&g->bosses, defs, count);
+    trial_reset(&g->trial, defs, count);
 }
 
 // Distance from a point to the player's capsule axis.

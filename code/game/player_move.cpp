@@ -671,6 +671,7 @@ void sim_step(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const S
     if (g) gameplay_step(g, s, m, dt);
     if (g) bosses_step(g, s, m, world, dt);  // before enemies_step, which consumes the pound landing
     if (g) enemies_step(g, s, m, world, dt);
+    if (g) trial_step(g, s, m, cmd, dt);
     bool bad = !std::isfinite(s->pos.x) || !std::isfinite(s->pos.y) || !std::isfinite(s->pos.z) ||
                !std::isfinite(s->vel.x) || !std::isfinite(s->vel.y) || !std::isfinite(s->vel.z);
     bool fell = world->grav ? s->void_time > m->void_time_s : s->pos.y < m->void_height;
@@ -683,6 +684,17 @@ void sim_step(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const S
         s->respawns += 1;
         vec3 at = g ? g->checkpoint_pos : world->spawn_pos;
         f32 yaw = g ? g->checkpoint_yaw : world->spawn_yaw;
+        if (g && g->trial.has_goal && (cmd->pressed & BTN_RESPAWN)) {
+            // In a speed challenge R restarts the run from the level start.
+            at = world->spawn_pos;
+            yaw = world->spawn_yaw;
+            g->checkpoint_pos = at;
+            g->checkpoint_yaw = yaw;
+            g->checkpoint_index = -1;
+            g->trial.running = g->trial.finished = 0;
+            g->trial.ticks = 0;
+            g->trial.medal = 0;
+        }
         player_spawn(s, at, yaw, m);  // the view resets to the checkpoint's yaw
         player_orient_to_gravity(s, m, world->grav);
         if (down) {
