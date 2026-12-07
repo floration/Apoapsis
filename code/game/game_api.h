@@ -10,7 +10,7 @@
 #include "core/core_math.h"
 #include "core/core_types.h"
 
-#define GAME_API_VERSION 6u
+#define GAME_API_VERSION 7u
 
 // ---------------------------------------------------------------------------------------------
 // Input, sampled once per fixed tick.
@@ -96,6 +96,9 @@ struct RenderFrame {
     vec3 sun_color;
     vec3 ambient_color;
     vec3 clear_color;
+    f32 bloom_strength;   // 0 = off
+    f32 bloom_threshold;  // linear brightness where bloom starts
+    f32 exposure;         // multiplier before the tonemap (0 means 1)
     u32 mesh_count;
     DrawMesh meshes[RENDER_MAX_MESHES];
 };
