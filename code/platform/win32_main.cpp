@@ -420,6 +420,11 @@ static void autobake_poll(f64 now) {
     }
 }
 
+static XInputPads* g_pads;
+static void api_rumble(f32 low, f32 high, f32 seconds) {
+    if (g_pads) xinput_rumble(g_pads, now_seconds(), low, high, seconds);
+}
+
 static u32 api_create_mesh(const char* key, const f32* vertices, u32 vertex_count, const u32* indices, u32 index_count) {
     return g_renderer ? renderer_create_mesh(g_renderer, key, vertices, vertex_count, indices, index_count) : MESH_INVALID;
 }
@@ -627,6 +632,12 @@ static void draw_engine_hud(f32* y_out, const Renderer* r, const FixedClock* clo
         dd_text(&g_dd, x, y, red, line);
     }
     y += lh;
+    if (r->ts_pool) {
+        str_format(line, sizeof(line), "GPU %.2f ms  (shadow %.2f  scene %.2f  post %.2f)  |  budget 6.94 ms for 144 fps", r->gpu_ms[3], r->gpu_ms[0],
+                   r->gpu_ms[1], r->gpu_ms[2]);
+        dd_text(&g_dd, x, y, r->gpu_ms[3] > 6.94 ? yellow : grey, line);
+        y += lh;
+    }
     if (r->validation) {
         str_format(line, sizeof(line), "Vulkan validation: %ld errors, %ld warnings", r->validation_errors,
                    r->validation_warnings);
@@ -781,6 +792,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     engine.read_asset = api_read_asset;
     engine.create_mesh = api_create_mesh;
     engine.asset_time = api_asset_time;
+    engine.rumble = api_rumble;
     engine.draw_rect = api_draw_rect;
     engine.draw_text_scaled = api_draw_text_scaled;
     engine.write_save = api_write_save;
@@ -813,6 +825,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
 
     XInputPads pads;
     xinput_init(&pads);
+    g_pads = &pads;
     FixedClock clock;
     fixed_clock_init(&clock, g_engine_tuning.tick_hz, max_ticks_for(g_engine_tuning));
     g_engine_tuning.changed = false;
@@ -968,7 +981,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
         f32 yaw = render_frame->camera_yaw, pitch = render_frame->camera_pitch;
         if (render_frame->look_rad_per_count > 0.0f && window.mouse_captured) {
             yaw -= input.mouse_dx * render_frame->look_rad_per_count;
-            pitch = clampf(pitch - input.mouse_dy * render_frame->look_rad_per_count * (render_frame->look_pitch_sign < 0.0f ? -1.0f : 1.0f), -render_frame->pitch_limit_rad,
+            f32 sign = render_frame->look_pitch_sign < 0.0f ? -1.0f : 1.0f;
+            pitch = clampf(pitch - sign * input.mouse_dy * render_frame->look_rad_per_count, -render_frame->pitch_limit_rad,
                            render_frame->pitch_limit_rad);
         }
         if (game.dll)
@@ -1025,6 +1039,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
             char audio_line[160];
             audio_status(g_audio, audio_line, sizeof(audio_line));
             LOGI("%s", audio_line);
+            if (renderer->ts_pool)
+                LOGI("gpu: %.3f ms (shadow %.3f, scene %.3f, post %.3f)", renderer->gpu_ms[3], renderer->gpu_ms[0], renderer->gpu_ms[1],
+                     renderer->gpu_ms[2]);
             perf_reset(&perf, now, clock.dropped_ticks);
             g_pacer.max_read_to_submit = g_pacer.max_submit_to_done = 0.0;
         }

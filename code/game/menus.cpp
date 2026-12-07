@@ -49,6 +49,11 @@ static void settings_apply(GameState* s) {
     const Settings& t = s->settings;
     s->cam.fov_deg = clampf(t.fov_deg, 60.0f, 140.0f);
     s->cam.mouse_sensitivity = clampf(t.sensitivity, 0.05f, 20.0f);
+    s->cam.mouse_invert_y = t.invert_y ? 1.0f : 0.0f;
+    s->cam.pad_invert_y = t.pad_invert_y ? 1.0f : 0.0f;
+    s->cam.fov_kick = clampf(t.fov_kick, 0.0f, 3.0f);
+    s->cam.gravity_indicator = t.gravity_indicator ? 1.0f : 0.0f;
+    s->cam.rumble = clampf(t.rumble, 0.0f, 1.0f);
     f32 slew = s->cfg_body_slew * clampf(t.gravity_turn, 0.1f, 4.0f);
     f32 hop = t.auto_hop ? 1.0f : 0.0f;
     if (slew != s->move.body_up_slew_rad_per_s || hop != s->move.auto_hop) {
@@ -59,11 +64,20 @@ static void settings_apply(GameState* s) {
     s->scene.bloom_strength = s->cfg_bloom * clampf(t.bloom, 0.0f, 2.0f);
 }
 
+static void settings_from_camera(GameState* s) {
+    s->settings.invert_y = s->cam.mouse_invert_y > 0.5f;
+    s->settings.pad_invert_y = s->cam.pad_invert_y > 0.5f;
+    s->settings.fov_kick = s->cam.fov_kick;
+    s->settings.gravity_indicator = s->cam.gravity_indicator > 0.5f;
+    s->settings.rumble = s->cam.rumble;
+}
+
 // camera.cfg was edited by hand while running: its FOV and sensitivity become the settings.
 static void settings_camera_cfg_changed(GameState* s) {
     if (!s->settings_loaded) return;
     s->settings.fov_deg = s->cam.fov_deg;
     s->settings.sensitivity = s->cam.mouse_sensitivity;
+    settings_from_camera(s);
     settings_save(s);
 }
 
@@ -290,6 +304,7 @@ static void settings_load(GameState* s, const FrameInput* in) {
         s->settings.tearless = in->tearless;
         s->settings.fullscreen = in->fullscreen;
         s->settings.auto_hop = s->move.auto_hop > 0.5f ? 1 : 0;
+        settings_from_camera(s);
         settings_save(s);
     }
     s->request_tearless = (i8)(s->settings.tearless ? 1 : 0);
@@ -446,11 +461,12 @@ static void menu_levels(GameState* s, Ui* u, const UiInput& ui) {
 
 static void menu_settings(GameState* s, Ui* u, const UiInput& ui) {
     Settings* t = &s->settings;
-    ui_begin(u, g_engine, ui, &s->focus[MENU_SETTINGS], "SETTINGS", 16, 52);
+    ui_begin(u, g_engine, ui, &s->focus[MENU_SETTINGS], "SETTINGS", 20, 52);
     bool changed = false;
     changed |= ui_slider(u, "Field of view", &t->fov_deg, 60.0f, 140.0f, 5.0f, "%.0f");
     changed |= ui_slider(u, "Mouse sensitivity", &t->sensitivity, 0.1f, 10.0f, 0.1f, "%.1f");
     changed |= ui_toggle(u, "Invert mouse Y", &t->invert_y);
+    changed |= ui_toggle(u, "Invert pad Y", &t->pad_invert_y);
     changed |= ui_slider(u, "Master volume", &t->master_volume, 0.0f, 2.0f, 0.05f, "%.2f");
     changed |= ui_slider(u, "Effects volume", &t->sfx_volume, 0.0f, 1.0f, 0.05f, "%.2f");
     static const char* const present[] = {"Tearing (lowest latency)", "Tearless (latent sync)"};
@@ -467,6 +483,9 @@ static void menu_settings(GameState* s, Ui* u, const UiInput& ui) {
     changed |= ui_slider(u, "Gravity turn speed (comfort)", &t->gravity_turn, 0.25f, 2.0f, 0.25f, "x%.2f");
     changed |= ui_slider(u, "Bloom (comfort)", &t->bloom, 0.0f, 1.5f, 0.1f, "x%.1f");
     changed |= ui_toggle(u, "Auto-hop (hold jump)", &t->auto_hop);
+    changed |= ui_toggle(u, "Gravity arrow (comfort)", &t->gravity_indicator);
+    changed |= ui_slider(u, "Speed FOV kick", &t->fov_kick, 0.0f, 1.5f, 0.1f, "%.1f");
+    changed |= ui_slider(u, "Pad rumble", &t->rumble, 0.0f, 1.0f, 0.1f, "%.1f");
     changed |= ui_toggle(u, "Crosshair", &t->crosshair);
     changed |= ui_toggle(u, "Debug text", &t->show_debug);
     changed |= ui_toggle(u, "Skip the title screen", &t->skip_title);

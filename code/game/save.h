@@ -69,7 +69,7 @@ inline const char* action_name(u32 a) {
 }
 
 #define SETTINGS_MAGIC 0x54535041u  // "APST"
-#define SETTINGS_VERSION 1u
+#define SETTINGS_VERSION 2u
 
 struct Settings {
     BlobHeader h;
@@ -87,6 +87,11 @@ struct Settings {
     u32 show_debug;       // the engine and movement debug text
     u32 skip_title;       // start straight in the last slot
     u32 last_slot;
+    // Comfort and controller (camera.cfg names): pad_invert_y, fov_kick (deg per m/s), gravity_indicator, rumble 0..1.
+    u32 pad_invert_y;
+    f32 fov_kick;
+    u32 gravity_indicator;
+    f32 rumble;
     u32 binds[ACT_COUNT][2];  // Win32 virtual-key codes (mouse buttons included), 0 = unbound
 };
 
@@ -100,6 +105,8 @@ inline void settings_default(Settings* s) {
     s->bloom = 1.0f;
     s->crosshair = 1;
     s->show_debug = 1;
+    s->gravity_indicator = 1;
+    s->rumble = 0.6f;
     const u32 VK_SPACE_ = 0x20, VK_CONTROL_ = 0x11, VK_LBUTTON_ = 0x01, VK_RBUTTON_ = 0x02;
     const u32 defaults[ACT_COUNT][2] = {{'W', 0},         {'S', 0},           {'A', 0},  {'D', 0},           {VK_SPACE_, 0},
                                         {VK_CONTROL_, 'C'}, {'E', VK_RBUTTON_}, {'Q', 0}, {VK_LBUTTON_, 'F'}, {'R', 0}};

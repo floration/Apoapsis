@@ -10,7 +10,7 @@
 #include "core/core_math.h"
 #include "core/core_types.h"
 
-#define GAME_API_VERSION 13u
+#define GAME_API_VERSION 14u
 
 // ---------------------------------------------------------------------------------------------
 // Input, sampled once per fixed tick.
@@ -134,8 +134,8 @@ struct RenderFrame {
     f32 camera_yaw;           // radians, as of the latest tick plus any extrapolation the game wants
     f32 camera_pitch;         // radians
     f32 look_rad_per_count;   // mouse counts -> radians (0 disables the late latch)
+    f32 look_pitch_sign;      // -1 inverts mouse Y in the late latch (0 or 1: normal)
     f32 pitch_limit_rad;
-    f32 look_pitch_sign;      // -1: inverted mouse Y (settings); 0 or 1: normal
     quat camera_rot;          // filled in by the engine
     f32 fov_x_deg;     // horizontal FOV
     f32 near_z;
@@ -216,6 +216,8 @@ struct EngineApi {
     // Last-write time of an asset (same paths as read_asset), 0 if missing. The engine re-bakes
     // assets_src\levels\*.glb in the background when they change, so polling this sees new levels.
     u64 (*asset_time)(const char* path);
+    // Controller rumble (0..1 low / high frequency motors) for seconds; ignored without a pad.
+    void (*rumble)(f32 low, f32 high, f32 seconds);
 
     // Menus: a filled rectangle and scaled text in screen pixels (drawn in call order with the text).
     void (*draw_rect)(f32 x, f32 y, f32 w, f32 h, vec4 color);
