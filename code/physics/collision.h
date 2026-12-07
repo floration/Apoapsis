@@ -5,13 +5,21 @@
 // come. A capsule is a segment (p0..p1) plus a radius. coll_sweep_capsule finds the exact
 // first time of impact of a capsule moving along d against the candidate triangles, which is
 // what keeps fast bunny hops from tunnelling. The broadphase is a flat AABB scan done once per
-// tick (coll_gather); a BVH replaces it when levels get big (M2+).
+// tick (coll_gather), through a BVH over the static triangles once coll_build_bvh has run (M4),
+// plus a linear scan of the few moving-platform triangles.
 //
 // Triangles are two-sided. Units are metres.
 
 #include "core/core_math.h"
 
-#define COLL_MAX_TRIS 32768
+#define COLL_MAX_TRIS 65536
+#define COLL_MAX_DYNAMIC 1024
+
+struct BvhNode {
+    vec3 lo, hi;
+    u32 start;  // leaf: first entry in bvh_tris; inner: index of the left child (right = start + 1)
+    u32 count;  // leaf: triangle count; 0 for inner nodes
+};
 #define COLL_MAX_CANDIDATES 2048
 
 struct CollTri {
@@ -26,6 +34,13 @@ struct CollWorld {
     u32 dropped;  // triangles that did not fit
     i32 current_body;  // tag for triangles added next (-1 = static); set by coll_clear
     CollTri tris[COLL_MAX_TRIS];
+    // Broadphase (coll_build_bvh): static triangles in a BVH, moving ones listed.
+    bool bvh_built;
+    u32 bvh_node_count;
+    BvhNode bvh[2 * COLL_MAX_TRIS];
+    u32 bvh_tris[COLL_MAX_TRIS];
+    u32 dyn_count;
+    u32 dyn_tris[COLL_MAX_DYNAMIC];
 };
 
 struct Capsule {
@@ -47,6 +62,10 @@ bool coll_add_tri(CollWorld* w, vec3 a, vec3 b, vec3 c);
 void coll_add_box(CollWorld* w, vec3 center, vec3 half_extents, quat rotation);
 // Rewrites the 12 triangles of a box added earlier at tris[first] (moving platforms).
 void coll_write_box(CollWorld* w, u32 first, vec3 center, vec3 half_extents, quat rotation);
+
+// Builds the broadphase over the current triangles (call after the world is built; adding
+// triangles later drops back to the linear scan until it is rebuilt).
+void coll_build_bvh(CollWorld* w);
 
 // Indices of all triangles whose bounds overlap [lo, hi]. Returns the count (capped at cap).
 u32 coll_gather(const CollWorld* w, vec3 lo, vec3 hi, u32* out, u32 cap);

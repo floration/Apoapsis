@@ -15,6 +15,8 @@
 
 #include "physics/collision.h"
 
+#include <algorithm>
+
 static inline vec3 vmin(vec3 a, vec3 b) { return V3(minf(a.x, b.x), minf(a.y, b.y), minf(a.z, b.z)); }
 static inline vec3 vmax(vec3 a, vec3 b) { return V3(maxf(a.x, b.x), maxf(a.y, b.y), maxf(a.z, b.z)); }
 static inline bool aabb_overlap(vec3 alo, vec3 ahi, vec3 blo, vec3 bhi) {
@@ -25,6 +27,9 @@ void coll_clear(CollWorld* w) {
     w->count = 0;
     w->dropped = 0;
     w->current_body = -1;
+    w->bvh_built = false;
+    w->bvh_node_count = 0;
+    w->dyn_count = 0;
 }
 
 bool coll_add_tri(CollWorld* w, vec3 a, vec3 b, vec3 c) {
@@ -43,6 +48,7 @@ bool coll_add_tri(CollWorld* w, vec3 a, vec3 b, vec3 c) {
     t->lo = vmin(a, vmin(b, c));
     t->hi = vmax(a, vmax(b, c));
     t->body = w->current_body;
+    w->bvh_built = false;  // stale until rebuilt
     return true;
 }
 
@@ -93,7 +99,89 @@ void coll_write_box(CollWorld* w, u32 first, vec3 center, vec3 h, quat q) {
         tri->hi = vmax(tri->a, vmax(tri->b, tri->c));
     }
 }
+// Median-split BVH, 4 triangles per leaf. Built once per level load; uses std::nth_element.
+static void bvh_bounds(const CollWorld* w, u32 start, u32 count, vec3* lo, vec3* hi, vec3* clo, vec3* chi) {
+    *lo = *clo = V3(1e30f, 1e30f, 1e30f);
+    *hi = *chi = V3(-1e30f, -1e30f, -1e30f);
+    for (u32 i = start; i < start + count; ++i) {
+        const CollTri* t = &w->tris[w->bvh_tris[i]];
+        *lo = vmin(*lo, t->lo);
+        *hi = vmax(*hi, t->hi);
+        vec3 c = (t->lo + t->hi) * 0.5f;
+        *clo = vmin(*clo, c);
+        *chi = vmax(*chi, c);
+    }
+}
+
+void coll_build_bvh(CollWorld* w) {
+    w->dyn_count = 0;
+    u32 n = 0;
+    for (u32 i = 0; i < w->count; ++i) {
+        if (w->tris[i].body >= 0) {
+            if (w->dyn_count < COLL_MAX_DYNAMIC) w->dyn_tris[w->dyn_count++] = i;
+        } else {
+            w->bvh_tris[n++] = i;
+        }
+    }
+    w->bvh_node_count = 1;
+    struct Item {
+        u32 node, start, count;
+    } stack[128];
+    u32 sp = 0;
+    stack[sp++] = {0, 0, n};
+    while (sp) {
+        Item it = stack[--sp];
+        BvhNode* node = &w->bvh[it.node];
+        vec3 clo, chi;
+        bvh_bounds(w, it.start, it.count, &node->lo, &node->hi, &clo, &chi);
+        if (it.count <= 4 || w->bvh_node_count + 2 > ARRAY_COUNT(w->bvh) || sp + 2 > ARRAY_COUNT(stack)) {
+            node->start = it.start;
+            node->count = it.count;
+            continue;
+        }
+        vec3 ext = chi - clo;
+        int axis = ext.x > ext.y && ext.x > ext.z ? 0 : (ext.y > ext.z ? 1 : 2);
+        u32 half = it.count / 2;
+        const CollWorld* cw = w;
+        std::nth_element(w->bvh_tris + it.start, w->bvh_tris + it.start + half, w->bvh_tris + it.start + it.count,
+                         [cw, axis](u32 a, u32 b) {
+                             return cw->tris[a].lo[axis] + cw->tris[a].hi[axis] < cw->tris[b].lo[axis] + cw->tris[b].hi[axis];
+                         });
+        u32 left = w->bvh_node_count;
+        w->bvh_node_count += 2;
+        node->start = left;
+        node->count = 0;
+        stack[sp++] = {left, it.start, half};
+        stack[sp++] = {left + 1, it.start + half, it.count - half};
+    }
+    w->bvh_built = true;
+}
+
 u32 coll_gather(const CollWorld* w, vec3 lo, vec3 hi, u32* out, u32 cap) {
+    if (w->bvh_built) {
+        u32 n = 0;
+        u32 stack[128];
+        u32 sp = 0;
+        if (w->bvh_node_count) stack[sp++] = 0;
+        while (sp && n < cap) {
+            const BvhNode* node = &w->bvh[stack[--sp]];
+            if (!aabb_overlap(node->lo, node->hi, lo, hi)) continue;
+            if (node->count) {
+                for (u32 i = node->start; i < node->start + node->count && n < cap; ++i) {
+                    u32 ti = w->bvh_tris[i];
+                    if (aabb_overlap(w->tris[ti].lo, w->tris[ti].hi, lo, hi)) out[n++] = ti;
+                }
+            } else if (sp + 2 <= ARRAY_COUNT(stack)) {
+                stack[sp++] = node->start;
+                stack[sp++] = node->start + 1;
+            }
+        }
+        for (u32 i = 0; i < w->dyn_count && n < cap; ++i) {
+            u32 ti = w->dyn_tris[i];
+            if (aabb_overlap(w->tris[ti].lo, w->tris[ti].hi, lo, hi)) out[n++] = ti;
+        }
+        return n;
+    }
     u32 n = 0;
     for (u32 i = 0; i < w->count && n < cap; ++i)
         if (aabb_overlap(w->tris[i].lo, w->tris[i].hi, lo, hi)) out[n++] = i;

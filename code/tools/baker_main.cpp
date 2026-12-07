@@ -186,15 +186,55 @@ struct Level {
     u32 field_count;
     PakSpawn spawn;
     bool has_spawn;
+    PakKinematic kin[16];
+    u32 kin_count;
     u32 warnings;
 };
 
 static const JsonValue* extras_of(const JsonValue* node) { return json_get(node, "extras"); }
 
+static vec3 blender_dir(const JsonValue* arr, vec3 fallback) {
+    // Custom-property vectors are in Blender's Z-up axes: (x, y, z) -> game (x, z, -y).
+    if (!arr || arr->count < 3) return fallback;
+    vec3 b = V3((f32)json_number(json_at(arr, 0), 0), (f32)json_number(json_at(arr, 1), 0), (f32)json_number(json_at(arr, 2), 0));
+    return normalize_or(V3(b.x, b.z, -b.y), fallback);
+}
+
 static void bake_mesh(const Glb* g, const JsonValue* node, const mat4& world, Level* lv) {
     const JsonValue* mesh = json_at(json_get(g->json, "meshes"), (u32)json_number(json_get(node, "mesh"), -1));
     if (!mesh) return;
     const char* name = json_string(json_get(node, "name"), "?");
+    // Moving platforms: a cube (Blender's default 2 m cube, scaled) with apo_motion becomes a
+    // kinematic box instead of static geometry.
+    const char* motion = json_string(json_get(extras_of(node), "apo_motion"), nullptr);
+    if (motion) {
+        if (lv->kin_count >= ARRAY_COUNT(lv->kin)) {
+            LOGW("%s: too many moving platforms", name);
+            lv->warnings++;
+            return;
+        }
+        const JsonValue* ex = extras_of(node);
+        PakKinematic* k = &lv->kin[lv->kin_count++];
+        memset(k, 0, sizeof(*k));
+        vec3 scale;
+        quat rot = matrix_rotation(world, &scale);
+        k->motion = strcmp(motion, "spin") == 0 ? 1u : 0u;
+        k->center[0] = world.m[12], k->center[1] = world.m[13], k->center[2] = world.m[14];
+        k->rot[0] = rot.x, k->rot[1] = rot.y, k->rot[2] = rot.z, k->rot[3] = rot.w;
+        k->half[0] = scale.x, k->half[1] = scale.y, k->half[2] = scale.z;  // a 2 m cube scaled by s has half size s
+        vec3 axis = blender_dir(json_get(ex, "apo_axis"), k->motion ? V3(0, 1, 0) : V3(1, 0, 0));
+        k->axis[0] = axis.x, k->axis[1] = axis.y, k->axis[2] = axis.z;
+        k->amplitude = (f32)json_number(json_get(ex, "apo_amplitude"), 4);
+        k->period = (f32)json_number(json_get(ex, "apo_period"), 6);
+        k->rate = (f32)json_number(json_get(ex, "apo_rate"), 0.6);
+        k->color[0] = k->color[1] = k->color[2] = 0.8f;
+        k->color[3] = 0.6f;
+        const JsonValue* prim = json_at(json_get(mesh, "primitives"), 0);
+        const JsonValue* mat = json_at(json_get(g->json, "materials"), (u32)json_number(json_get(prim, "material"), -1));
+        const JsonValue* bc = json_get(json_get(mat, "pbrMetallicRoughness"), "baseColorFactor");
+        for (u32 i = 0; i < 3 && bc; ++i) k->color[i] = (f32)json_number(json_at(bc, i), 0.8);
+        return;
+    }
     u32 collide = (u32)json_number(json_get(extras_of(node), "apo_collide"), json_number(json_get(json_get(mesh, "extras"), "apo_collide"), 1));
     mat4 inv;
     mat4_inverse(world, &inv);
@@ -334,6 +374,7 @@ static bool write_pak(const wchar_t* path, const Level* lv) {
         {PAK_LEVEL_SUBMESHES, lv->submeshes, lv->submesh_count * (u32)sizeof(PakSubmesh)},
         {PAK_LEVEL_GRAVITY, lv->fields, lv->field_count * (u32)sizeof(PakGravity)},
         {PAK_LEVEL_SPAWN, &lv->spawn, lv->has_spawn ? (u32)sizeof(PakSpawn) : 0},
+        {PAK_LEVEL_KINEMATIC, lv->kin, lv->kin_count * (u32)sizeof(PakKinematic)},
     };
     PakHeader h = {PAK_MAGIC, PAK_VERSION, (u32)ARRAY_COUNT(blobs), 0};
     PakEntry entries[ARRAY_COUNT(blobs)] = {};
@@ -389,8 +430,8 @@ static bool bake_file(Arena* scratch, const wchar_t* src, const wchar_t* dst) {
         lv.warnings++;
     }
     bool ok = write_pak(dst, &lv);
-    LOGI("%ls -> %ls: %u vertices, %u triangles, %u submeshes, %u gravity fields%s%s", src, dst, lv.vert_count,
-         lv.index_count / 3, lv.submesh_count, lv.field_count, lv.has_spawn ? ", spawn" : "", ok ? "" : "  WRITE FAILED");
+    LOGI("%ls -> %ls: %u vertices, %u triangles, %u submeshes, %u gravity fields, %u moving%s%s", src, dst, lv.vert_count,
+         lv.index_count / 3, lv.submesh_count, lv.field_count, lv.kin_count, lv.has_spawn ? ", spawn" : "", ok ? "" : "  WRITE FAILED");
     scratch->used = mark;
     return ok && lv.warnings == 0;
 }

@@ -10,6 +10,7 @@
 #include "physics/collision.cpp"
 #include "physics/gravity.cpp"
 
+#include <algorithm>
 #include <cstring>
 
 #include "core/core_test.h"
@@ -860,7 +861,31 @@ static void test_gravity_rail(TestContext* t) {
     TEST_CHECK(t, length(s.pos - p0) > 4.0f);
     TEST_CHECK(t, s.respawns == 0);
 }
+// The BVH broadphase finds exactly the triangles the linear scan finds.
+static void test_bvh_gather(TestContext* t) {
+    planet_map_build(&g_tmap, &g_tw);
+    static u32 a[COLL_MAX_CANDIDATES], b[COLL_MAX_CANDIDATES];
+    TestRng rng = {77};
+    u32 checked = 0;
+    for (u32 iter = 0; iter < 300; ++iter) {
+        vec3 c = V3(rng_f32(&rng, -70, 40), rng_f32(&rng, -20, 20), rng_f32(&rng, -110, 15));
+        vec3 e = V3(rng_f32(&rng, 2, 15), rng_f32(&rng, 2, 15), rng_f32(&rng, 2, 15));
+        g_tw.bvh_built = false;
+        u32 na = coll_gather(&g_tw, c - e, c + e, a, COLL_MAX_CANDIDATES);
+        coll_build_bvh(&g_tw);
+        u32 nb = coll_gather(&g_tw, c - e, c + e, b, COLL_MAX_CANDIDATES);
+        if (na >= COLL_MAX_CANDIDATES) continue;  // truncated: the two orders keep different subsets
+        TEST_CHECK(t, na == nb);
+        std::sort(a, a + na);
+        std::sort(b, b + nb);
+        TEST_CHECK(t, na != nb || memcmp(a, b, na * sizeof(u32)) == 0);
+        if (na) checked += 1;
+    }
+    TEST_CHECK(t, checked > 50);
+    TEST_CHECK(t, g_tw.bvh_built && g_tw.dyn_count == 36);  // three moving platforms
+}
 static const TestCase g_game_tests[] = {
+    {"coll.bvh_gather", test_bvh_gather},
     {"grav.rail", test_gravity_rail},
     {"kin.platforms", test_platforms},
     {"grav.fields", test_gravity_fields},

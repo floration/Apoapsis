@@ -69,6 +69,27 @@ finish(p, grey)
 empty("StartGravity", (0, 0, -5), (20, 12, 15), apo_gravity="planar", apo_strength=25.0, apo_priority=1, apo_blend=2.0)
 empty("Spawn", (0, -4, 0.02), apo_spawn=1)
 
+# Moving platforms: a cube (scaled 2 m cube) with apo_motion becomes a kinematic box.
+#   apo_motion = "slide": apo_axis (Blender axes), apo_amplitude (m each way), apo_period (s)
+#   apo_motion = "spin":  apo_axis, apo_rate (rad/s)
+red = material("Mover", (0.9, 0.4, 0.4), 0.6)
+bpy.ops.mesh.primitive_cube_add(size=2, location=(13, 0, -0.5))
+d = bpy.context.object
+d.name = "SpinDisc"
+d.scale = (4, 4, 0.5)
+d["apo_motion"] = "spin"
+d["apo_axis"] = [0.0, 0.0, 1.0]
+d["apo_rate"] = 0.6
+finish(d, red)
+bpy.ops.mesh.primitive_cube_add(size=2, location=(0, -9, 1.5))
+sl = bpy.context.object
+sl.name = "Slider"
+sl.scale = (2, 2, 0.25)
+sl["apo_motion"] = "slide"
+sl["apo_axis"] = [1.0, 0.0, 0.0]
+sl["apo_amplitude"] = 8.0
+sl["apo_period"] = 6.0
+finish(sl, red)
 # Planet Verdant, ahead and below: run off the platform's far edge.
 bpy.ops.mesh.primitive_uv_sphere_add(segments=64, ring_count=32, radius=9, location=(0, 34, -8))
 finish(bpy.context.object, green, smooth=True).name = "Verdant"
