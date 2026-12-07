@@ -1461,8 +1461,13 @@ static void test_trials(TestContext* t) {
     TEST_CHECK(t, ghost_load(&gl, gbuf, sizeof(gbuf)) && gl.h.count == 100 && gl.samples[42].pos.x == 42.0f);
 }
 #include "game/powerups_tests.cpp"
+#include "game/menus_tests.cpp"
 
 static const TestCase g_game_tests[] = {
+    {"save.blob", test_save_blob},
+    {"save.progress", test_save_progress},
+    {"game.warps", test_warps},
+    {"ui.widgets", test_ui_widgets},
     {"power.pickup", test_power_pickup},
     {"power.blast", test_power_blast},
     {"power.grapple", test_power_grapple},

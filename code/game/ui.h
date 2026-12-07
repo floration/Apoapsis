@@ -33,8 +33,8 @@ struct Ui {
     bool back;     // back was pressed and nothing else used it
 };
 
-static const vec4 UI_PANEL = {0.03f, 0.04f, 0.08f, 0.82f};
-static const vec4 UI_ROW = {0.12f, 0.14f, 0.22f, 0.65f};
+static const vec4 UI_PANEL = {0.03f, 0.04f, 0.08f, 0.94f};
+static const vec4 UI_ROW = {0.12f, 0.14f, 0.22f, 0.9f};
 static const vec4 UI_ROW_FOCUS = {0.25f, 0.42f, 0.85f, 0.85f};
 static const vec4 UI_TEXT = {0.92f, 0.94f, 1.0f, 1.0f};
 static const vec4 UI_DIM = {0.6f, 0.64f, 0.72f, 1.0f};
@@ -65,7 +65,7 @@ inline void ui_begin(Ui* u, const EngineApi* e, const UiInput& in, i32* focus, c
     f32 h = title_h + u->row_h * (f32)rows + in.line_h * (1.0f + 1.3f * (f32)extra_lines);
     u->x = (in.screen_w - u->w) * 0.5f;
     f32 top = maxf((in.screen_h - h) * 0.5f, 10.0f);
-    ui_rect(u, 0, 0, in.screen_w, in.screen_h, V4(0, 0, 0, 0.35f));
+    ui_rect(u, 0, 0, in.screen_w, in.screen_h, V4(0, 0, 0, 0.5f));
     ui_rect(u, u->x - 14.0f, top - 10.0f, u->w + 28.0f, h + 20.0f, UI_PANEL);
     f32 scale = 1.8f;
     ui_text_big(u, u->x + (u->w - in.char_w * scale * (f32)strlen(title)) * 0.5f, top + in.line_h * 0.4f, scale, UI_ACCENT, title);
