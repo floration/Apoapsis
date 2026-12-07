@@ -121,7 +121,43 @@ static u32 synth_movement(u32 id, f32* out) {
             lp2 += (lp - lp2) * 0.25f;
             out[i] = lp2 * 2.2f * std::exp(-t * 60.0f) * minf(t * 2000.0f, 1.0f);
         }
-    } else if (id == SOUND_HOP) {
+    } else if (id == SOUND_PICKUP || id == SOUND_CORE || id == SOUND_CHECKPOINT) {
+        // Bell-like chimes: a shard is one quick high note, a core a rising major arpeggio, a
+        // checkpoint two low notes.
+        const f32 shard[] = {1567.98f, 2349.32f};
+        const f32 core[] = {523.25f, 659.25f, 783.99f, 1046.5f};
+        const f32 check[] = {392.0f, 587.33f};
+        const f32* notes = id == SOUND_PICKUP ? shard : id == SOUND_CORE ? core : check;
+        u32 count = id == SOUND_CORE ? 4 : 2;
+        f32 gap = id == SOUND_PICKUP ? 0.05f : id == SOUND_CORE ? 0.09f : 0.12f;
+        len = (u32)((gap * (f32)count + (id == SOUND_CORE ? 0.9f : 0.35f)) * sr);
+        for (u32 n = 0; n < count; ++n) {
+            u32 start = (u32)(gap * (f32)n * sr);
+            for (u32 i = start; i < len; ++i) {
+                f32 t = (f32)(i - start) / sr;
+                f32 env = std::exp(-t * (id == SOUND_CORE ? 4.0f : 9.0f)) * minf(t * 600.0f, 1.0f);
+                out[i] += (std::sin(6.2831853f * notes[n] * t) + 0.3f * std::sin(6.2831853f * notes[n] * 2.0f * t)) * env * 0.4f;
+            }
+        }
+    } else if (id == SOUND_HURT) {
+        len = AUDIO_SAMPLE_RATE * 30 / 100;
+        f32 phase = 0.0f, lp = 0.0f;
+        for (u32 i = 0; i < len; ++i) {
+            f32 t = (f32)i / sr;
+            phase += 6.2831853f * (330.0f - 600.0f * t) / sr;
+            lp += (rnd() - lp) * 0.3f;
+            f32 sq = std::sin(phase) > 0.0f ? 1.0f : -1.0f;
+            out[i] = (sq * 0.35f + lp * 0.6f) * std::exp(-t * 9.0f) * minf(t * 800.0f, 1.0f);
+        }
+    } else if (id == SOUND_LAUNCH) {
+        len = AUDIO_SAMPLE_RATE * 55 / 100;
+        f32 phase = 0.0f, lp = 0.0f;
+        for (u32 i = 0; i < len; ++i) {
+            f32 t = (f32)i / sr;
+            phase += 6.2831853f * (180.0f + 900.0f * t) / sr;
+            lp += (rnd() - lp) * (0.05f + t * 0.4f);
+            out[i] = (std::sin(phase) * 0.4f + lp * 1.5f) * std::exp(-t * 4.0f) * minf(t * 300.0f, 1.0f);
+        }    } else if (id == SOUND_HOP) {
         len = AUDIO_SAMPLE_RATE * 18 / 100;
         for (u32 i = 0; i < len; ++i) {
             f32 t = (f32)i / sr;

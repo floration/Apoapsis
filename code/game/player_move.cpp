@@ -527,12 +527,26 @@ void sim_step(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const S
               PlayerDebug* dbg) {
     if (world->kin) kin_update(world->kin, world->coll, (f32)(s->ticks + 1) * dt, dt);
     player_tick_world(s, cmd, m, world, dt, dbg);
+    GameplayState* g = world->play;
+    if (g) gameplay_step(g, s, m, dt);
     bool bad = !std::isfinite(s->pos.x) || !std::isfinite(s->pos.y) || !std::isfinite(s->pos.z) ||
                !std::isfinite(s->vel.x) || !std::isfinite(s->vel.y) || !std::isfinite(s->vel.z);
     bool fell = world->grav ? s->void_time > m->void_time_s : s->pos.y < m->void_height;
-    if (bad || (cmd->pressed & BTN_RESPAWN) || fell) {
+    if (g && fell) {  // the void costs a pip (handoff "Player state")
+        g->events |= EV_FELL;
+        if (g->health > 0) g->health -= 1;
+    }
+    bool down = g && g->health == 0;
+    if (bad || (cmd->pressed & BTN_RESPAWN) || fell || down) {
         s->respawns += 1;
-        player_spawn(s, world->spawn_pos, world->spawn_yaw, m);  // the view resets to the spawn yaw
+        vec3 at = g ? g->checkpoint_pos : world->spawn_pos;
+        f32 yaw = g ? g->checkpoint_yaw : world->spawn_yaw;
+        player_spawn(s, at, yaw, m);  // the view resets to the checkpoint's yaw
+        if (down) {
+            g->events |= EV_DOWN;
+            g->deaths += 1;
+            g->health = g->max_health;
+        }
         if (dbg) dbg->respawned = true;
     }
 }

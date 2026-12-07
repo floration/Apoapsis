@@ -48,6 +48,9 @@ struct TestMap {
     u32 level_mesh;  // MESH_INVALID when the map is built in code
     u32 submesh_count;
     PakSubmesh submeshes[128];
+    // Gameplay entities as placed in the level (the live copies are in GameplayState).
+    u32 entity_count;
+    Entity entity_defs[MAX_ENTITIES];
 };
 
 // Fills the map and the collision world.

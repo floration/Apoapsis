@@ -6,7 +6,7 @@
 #include <cstring>
 
 void replay_begin(Replay* r, const PlayerState* start, const MoveTuning* tuning, f32 dt, vec3 spawn_pos, f32 spawn_yaw,
-                  const char* build) {
+                  const char* build, const GameplayState* gameplay) {
     ReplayHeader* h = &r->h;
     memset(h, 0, sizeof(*h));
     h->magic = REPLAY_MAGIC;
@@ -21,6 +21,11 @@ void replay_begin(Replay* r, const PlayerState* start, const MoveTuning* tuning,
     h->spawn_yaw = spawn_yaw;
     h->tuning = *tuning;
     h->start = *start;
+    h->gameplay_size = sizeof(GameplayState);
+    if (gameplay) {
+        h->has_gameplay = 1;
+        memcpy(&h->gameplay, gameplay, sizeof(GameplayState));
+    }
 }
 
 bool replay_add(Replay* r, const PlayerCmd* cmd, const PlayerState* after) {
@@ -54,7 +59,7 @@ bool replay_load(Replay* r, const u8* data, u64 size, char* why, u32 why_cap) {
         return false;
     }
     if (h.header_size != sizeof(ReplayHeader) || h.cmd_size != sizeof(PlayerCmd) ||
-        h.state_size != sizeof(PlayerState) || h.tuning_size != sizeof(MoveTuning)) {
+        h.state_size != sizeof(PlayerState) || h.tuning_size != sizeof(MoveTuning) || h.gameplay_size != sizeof(GameplayState)) {
         snprintf(why, why_cap, "made by a build with a different layout");
         return false;
     }
@@ -93,9 +98,14 @@ bool replay_step(const Replay* r, ReplayPlayback* pb, PlayerState* s, const SimW
     return true;
 }
 
-bool replay_run(const Replay* r, const CollWorld* coll, const GravityWorld* grav, PlayerState* out, ReplayPlayback* pb) {
+bool replay_run(const Replay* r, const CollWorld* coll, const GravityWorld* grav, PlayerState* out, ReplayPlayback* pb,
+                GameplayState* gameplay) {
     *pb = {};
-    SimWorld world = {(CollWorld*)coll, grav, r->h.spawn_pos, r->h.spawn_yaw, nullptr};
+    SimWorld world = {(CollWorld*)coll, grav, r->h.spawn_pos, r->h.spawn_yaw, nullptr, nullptr};
+    if (gameplay && r->h.has_gameplay) {
+        memcpy(gameplay, &r->h.gameplay, sizeof(GameplayState));
+        world.play = gameplay;
+    }
     *out = r->h.start;
     while (replay_step(r, pb, out, &world, nullptr)) {
     }

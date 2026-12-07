@@ -27,6 +27,7 @@
 #include "core/core_math.h"
 #include "core/pak.h"
 #include "physics/gravity.h"
+#include "game/entities.h"
 
 static void stdout_sink(LogLevel level, const char* message) {
     printf("%s%s\n", level == LOG_ERROR ? "ERROR " : level == LOG_WARN ? "WARN  " : "", message);
@@ -188,6 +189,8 @@ struct Level {
     bool has_spawn;
     PakKinematic kin[16];
     u32 kin_count;
+    PakEntity entities[512];
+    u32 entity_count;
     u32 warnings;
 };
 
@@ -320,6 +323,22 @@ static void bake_empty(const JsonValue* node, const mat4& world, Level* lv) {
         lv->spawn = {{pos.x, pos.y, pos.z}, std::atan2(-fwd.x, -fwd.z)};
         lv->has_spawn = true;
     }
+    const char* ent = json_string(json_get(ex, "apo_entity"), nullptr);
+    if (ent) {
+        u32 type = entity_type_from_name(ent);
+        if (type == ENT_TYPE_COUNT) {
+            LOGW("%s: unknown apo_entity '%s'", name, ent);
+            lv->warnings++;
+        } else if (lv->entity_count < ARRAY_COUNT(lv->entities)) {
+            PakEntity* e = &lv->entities[lv->entity_count++];
+            vec3 up = quat_rotate(rot, V3(0, 1, 0));
+            e->type = type;
+            e->pos[0] = pos.x, e->pos[1] = pos.y, e->pos[2] = pos.z;
+            e->dir[0] = up.x, e->dir[1] = up.y, e->dir[2] = up.z;
+            e->radius = (f32)json_number(json_get(ex, "apo_radius"), entity_default_radius(type));
+            e->value = (f32)json_number(json_get(ex, "apo_speed"), 20);
+        }
+    }
     const char* kind = json_string(json_get(ex, "apo_gravity"), nullptr);
     if (!kind) return;
     u32 shape = strcmp(kind, "point") == 0         ? GRAV_POINT
@@ -375,6 +394,7 @@ static bool write_pak(const wchar_t* path, const Level* lv) {
         {PAK_LEVEL_GRAVITY, lv->fields, lv->field_count * (u32)sizeof(PakGravity)},
         {PAK_LEVEL_SPAWN, &lv->spawn, lv->has_spawn ? (u32)sizeof(PakSpawn) : 0},
         {PAK_LEVEL_KINEMATIC, lv->kin, lv->kin_count * (u32)sizeof(PakKinematic)},
+        {PAK_LEVEL_ENTITIES, lv->entities, lv->entity_count * (u32)sizeof(PakEntity)},
     };
     PakHeader h = {PAK_MAGIC, PAK_VERSION, (u32)ARRAY_COUNT(blobs), 0};
     PakEntry entries[ARRAY_COUNT(blobs)] = {};
@@ -430,8 +450,8 @@ static bool bake_file(Arena* scratch, const wchar_t* src, const wchar_t* dst) {
         lv.warnings++;
     }
     bool ok = write_pak(dst, &lv);
-    LOGI("%ls -> %ls: %u vertices, %u triangles, %u submeshes, %u gravity fields, %u moving%s%s", src, dst, lv.vert_count,
-         lv.index_count / 3, lv.submesh_count, lv.field_count, lv.kin_count, lv.has_spawn ? ", spawn" : "", ok ? "" : "  WRITE FAILED");
+    LOGI("%ls -> %ls: %u vertices, %u triangles, %u submeshes, %u gravity fields, %u moving, %u entities%s%s", src, dst, lv.vert_count,
+         lv.index_count / 3, lv.submesh_count, lv.field_count, lv.kin_count, lv.entity_count, lv.has_spawn ? ", spawn" : "", ok ? "" : "  WRITE FAILED");
     scratch->used = mark;
     return ok && lv.warnings == 0;
 }

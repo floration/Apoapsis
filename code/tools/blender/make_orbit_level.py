@@ -126,5 +126,34 @@ bpy.ops.mesh.primitive_torus_add(major_radius=12, minor_radius=3.6, major_segmen
 finish(bpy.context.object, pink, smooth=True).name = "Ring"
 empty("RingGravity", (-58, 100, 4), apo_gravity="ring", apo_length=12.0, apo_radius=13.0, apo_strength=28.0, apo_blend=3.0)
 
+# Gameplay entities: empties with apo_entity = shard | core | checkpoint | hazard | launchpad | healthup
+# (optional apo_radius; launch pads launch along the empty's local Z at apo_speed m/s).
+def ent(name, kind, location, **props):
+    return empty(name, location, apo_entity=kind, **props)
+
+
+for i in range(12):  # a ring of shards around Verdant
+    a = 2 * math.pi * i / 12
+    ent(f"Shard{i}", "shard", (11 * math.cos(a), 34 + 11 * math.sin(a), -8))
+ent("Checkpoint", "checkpoint", (0, 34, 1.05))
+ent("CoreEmber", "core", (24, 56, 10.5))
+ent("HealthUp", "healthup", (28.5, 18, -4))
+ent("Hazard1", "hazard", (-28, 60, 3.8))
+ent("Hazard2", "hazard", (-34.8, 60, -2))
+# A launch pad on Verdant's flank, aimed between "up" and the direction of Ember.
+pad_n = Vector((0.6, 0.6, 0.5)).normalized()
+pad = Vector((0, 34, -8)) + pad_n * 9.05
+to_ember = (Vector((24, 56, 4)) - pad).normalized()
+launch = (to_ember + pad_n * 0.8).normalized()
+lp = ent("LaunchPad", "launchpad", tuple(pad), apo_speed=26.0)
+lp.rotation_mode = "QUATERNION"
+lp.rotation_quaternion = Vector((0, 0, 1)).rotation_difference(launch)
+bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=1.4, depth=0.3, location=tuple(pad))
+pad_mesh = bpy.context.object
+pad_mesh.name = "LaunchPadDisc"
+pad_mesh.rotation_mode = "QUATERNION"
+pad_mesh.rotation_quaternion = Vector((0, 0, 1)).rotation_difference(pad_n)
+finish(pad_mesh, material("Pad", (0.3, 0.8, 1.0), 0.2))
+
 bpy.ops.export_scene.gltf(filepath=out_path, export_format="GLB", export_extras=True, export_yup=True, export_apply=True)
 print("exported", out_path)

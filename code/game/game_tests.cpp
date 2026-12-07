@@ -4,6 +4,7 @@
 // The values below are fixed test fixtures (the spec's first-pass numbers), not gameplay tuning:
 // they keep the tests meaningful when tuning/movement.cfg changes.
 
+#include "game/entities.cpp"
 #include "game/player_move.cpp"
 #include "game/replay.cpp"
 #include "game/test_map.cpp"
@@ -884,7 +885,54 @@ static void test_bvh_gather(TestContext* t) {
     TEST_CHECK(t, checked > 50);
     TEST_CHECK(t, g_tw.bvh_built && g_tw.dyn_count == 36);  // three moving platforms
 }
+// Gameplay: pickups heal and count, hazards hurt with invulnerability frames, the void costs a pip
+// and respawns at the checkpoint, running out of health respawns with full health, launch pads launch.
+static void test_gameplay(TestContext* t) {
+    MoveTuning m = test_tuning();
+    world_floor(&g_tw);
+    static GameplayState g;
+    Entity defs[] = {
+        {ENT_SHARD, V3(3, 1, 0), V3(0, 1, 0), 0.6f, 0},
+        {ENT_CHECKPOINT, V3(6, 0, 0), V3(0, 1, 0), 1.2f, 0},
+        {ENT_HAZARD, V3(10, 1, 0), V3(0, 1, 0), 0.8f, 0},
+        {ENT_LAUNCHPAD, V3(0, 0, -10), V3(0, 1, 0), 1.5f, 20},
+        {ENT_CORE, V3(-5, 1, 0), V3(0, 1, 0), 1.0f, 0},
+    };
+    gameplay_reset(&g, defs, ARRAY_COUNT(defs), V3(0, 0.02f, 0), 0);
+    TEST_CHECK(t, g.health == 3 && g.shards_total == 1 && g.cores_total == 1 && g.entities.live == 5);
+    SimWorld world = {&g_tw, nullptr, V3(0, 0.02f, 0), 0, nullptr, &g};
+    PlayerState s = {};
+    player_spawn(&s, V3(0, 0.02f, 0), YAW_PLUS_X, &m);
+    g.health = 2;
+    PlayerCmd c = cmd_none(YAW_PLUS_X);
+    c.move_fwd = 1;
+    u32 got_shard = 0, got_checkpoint = 0, hurt = 0;
+    for (u32 i = 0; i < 3000; ++i) {
+        sim_step(&s, &c, &m, &world, TICK, nullptr);
+        if (g.events & EV_SHARD) got_shard++;
+        if (g.events & EV_CHECKPOINT) got_checkpoint++;
+        if (g.events & EV_HURT) hurt++;
+    }
+    TEST_CHECK(t, got_shard == 1 && g.shards == 1 && g.entities.live == 4);
+    TEST_CHECK(t, got_checkpoint == 1 && g.checkpoint_index >= 0);
+    TEST_CHECK(t, hurt == 1);              // knocked back, and invulnerable long enough not to be hit twice
+    TEST_CHECK(t, g.health == 2);          // healed to 3 by the shard, then hurt once
+    PlayerCmd idle = cmd_none();
+    // Fall into the void: -1 pip, back at the checkpoint.
+    s.pos = V3(50, -60, 0);
+    sim_step(&s, &idle, &m, &world, TICK, nullptr);
+    TEST_CHECK(t, g.health == 1 && length(s.pos - V3(6, 0.05f, 0)) < 0.2f);
+    // Out of health: back at the checkpoint with full health.
+    s.pos = V3(50, -60, 0);
+    sim_step(&s, &idle, &m, &world, TICK, nullptr);
+    TEST_CHECK(t, g.health == 3 && g.deaths == 1 && (g.events & EV_DOWN));
+    // Launch pad.
+    player_spawn(&s, V3(0, 0.02f, -10), 0, &m);
+    sim_step(&s, &idle, &m, &world, TICK, nullptr);
+    TEST_CHECK(t, (g.events & EV_LAUNCH) && s.vel.y > 19.0f && !(s.flags & PF_GROUNDED));
+}
 static const TestCase g_game_tests[] = {
+    {"game.gameplay", test_gameplay},
     {"coll.bvh_gather", test_bvh_gather},
     {"grav.rail", test_gravity_rail},
     {"kin.platforms", test_platforms},

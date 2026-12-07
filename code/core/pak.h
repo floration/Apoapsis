@@ -30,6 +30,7 @@ struct PakEntry {
 #define PAK_LEVEL_GRAVITY "gravity"     // PakGravity[]
 #define PAK_LEVEL_SPAWN "spawn"         // PakSpawn
 #define PAK_LEVEL_KINEMATIC "kinematic" // PakKinematic[] (moving boxes)
+#define PAK_LEVEL_ENTITIES "entities"   // PakEntity[] (pickups, checkpoints, hazards, launch pads)
 
 struct PakVertex {
     f32 pos[3];
@@ -66,6 +67,14 @@ struct PakKinematic {
     f32 period;     // slide: seconds per back-and-forth
     f32 rate;       // spin: radians per second
     f32 color[4];
+};
+
+struct PakEntity {
+    u32 type;  // EntityType
+    f32 pos[3];
+    f32 dir[3];  // the empty's up axis (launch direction)
+    f32 radius;
+    f32 value;   // launch speed
 };
 
 struct PakSpawn {
