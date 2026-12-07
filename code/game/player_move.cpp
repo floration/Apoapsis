@@ -333,7 +333,11 @@ void player_tick_world(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m
     {
         f32 cosang = clampf(dot(s->body_up, up), -1.0f, 1.0f);
         f32 ang = std::acos(cosang);
-        f32 max_step = m->body_up_slew_rad_per_s * dt;
+        // Eased, not linear: the turn starts and ends gently (exponential approach), never faster
+        // than twice the rate, and finishes the last bit outright.
+        f32 k = m->body_up_slew_rad_per_s;
+        f32 max_step = minf(ang * (1.0f - std::exp(-k * dt)), 2.0f * k * dt);
+        if (ang < 1e-3f) max_step = ang;
         vec3 next = up;
         if (ang > max_step && ang > 1e-6f) {
             vec3 axis = cross(s->body_up, up);

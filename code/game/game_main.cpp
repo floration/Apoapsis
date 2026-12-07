@@ -25,7 +25,7 @@
 #endif
 
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 5u
+#define GAME_STATE_LAYOUT 6u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {
@@ -96,6 +96,7 @@ struct GameState {
     f32 last_takeoff_speed, last_hop_gain;
     u32 hop_chain;      // consecutive hops without friction
     u32 landed_tick;
+    u32 respawns_seen;
 
     // Replays: `rec` always records the current run; `play` is what is being played back.
     Replay rec;
@@ -454,6 +455,26 @@ static void begin_playback(GameState* s) {
         LOGW("replay was made by build '%s', this is '%s': it may not be exact", s->play.h.build, build_tag());
 }
 
+// While airborne, when gravity turns the view frame (jumping into another field, onto a rail),
+// keep looking where you were looking: re-express the old world-space look direction in the new
+// frame. The horizon still rolls toward the new up, but the view does not swing around (owner
+// feedback: the camera rotation felt bad). On the ground the view follows the surface as before,
+// so walking around a planet still looks along the ground.
+static void keep_look_direction(GameState* s, quat frame_before) {
+    quat now = s->player.frame;
+    bool airborne = !(s->player.flags & PF_GROUNDED);
+    if (!airborne || dot(frame_before, now) > 0.9999999f || s->player.respawns != s->respawns_seen) {
+        s->respawns_seen = s->player.respawns;
+        return;
+    }
+    quat old_view = frame_before * quat_axis_angle(V3(0, 1, 0), s->look_yaw) * quat_axis_angle(V3(1, 0, 0), s->look_pitch);
+    vec3 look = quat_rotate(old_view, V3(0, 0, -1));
+    vec3 local = quat_rotate(quat_conjugate(now), look);
+    f32 limit = deg_to_rad(s->cam.pitch_limit_deg);
+    s->look_pitch = clampf(std::asin(clampf(local.y, -1.0f, 1.0f)), -limit, limit);
+    if (absf(local.y) < 0.9999f) s->look_yaw = wrap_angle(std::atan2(-local.x, -local.z));
+}
+
 static void tick(GameMemory* memory, const TickInput* in) {
     GameState* s = get_state(memory);
     f32 dt = in->dt;
@@ -530,7 +551,9 @@ static void tick(GameMemory* memory, const TickInput* in) {
         update_look(s, in, dt);
         PlayerCmd cmd = build_cmd(s, in);
         bool was_grounded = (s->player.flags & PF_GROUNDED) != 0;
+        quat frame_before = s->player.frame;
         sim_step(&s->player, &cmd, &s->move, &s->sim, dt, &s->dbg);
+        keep_look_direction(s, frame_before);
         if (s->dbg.respawned) {
             s->look_yaw = s->player.yaw;
             s->look_pitch = s->player.pitch;
