@@ -58,7 +58,10 @@ static f64 now_seconds() {
 
 struct LogState {
     SRWLOCK lock;
-    HANDLE file;
+    HANDLE file;         // this session's log: logs\session_YYYY-MM-DD_HH-MM-SS.log
+    HANDLE latest;       // the same lines, in logs\latest.log
+    wchar_t dir[MAX_PATH];
+    wchar_t session_name[64];
     HANDLE stdout_handle;
     char recent[LOG_RECENT][240];
     LogLevel recent_level[LOG_RECENT];
@@ -74,9 +77,14 @@ static void engine_log_sink(LogLevel level, const char* message) {
     f64 t = now_seconds();
     u32 n = str_format(line, sizeof(line), "[%9.3f] %s %s\r\n", t, tag, message);
     AcquireSRWLockExclusive(&g_log.lock);
+    // Written straight to the OS (no user-space buffering), so nothing is lost on a crash.
     if (g_log.file != INVALID_HANDLE_VALUE && g_log.file) {
         DWORD written;
         WriteFile(g_log.file, line, n, &written, nullptr);
+    }
+    if (g_log.latest != INVALID_HANDLE_VALUE && g_log.latest) {
+        DWORD written;
+        WriteFile(g_log.latest, line, n, &written, nullptr);
     }
     if (g_log.stdout_handle) {
         DWORD written;
@@ -101,12 +109,64 @@ static void engine_assert_handler(const char* expr, const char* file, int line) 
     if (IsDebuggerPresent()) __debugbreak();
 }
 
-static void log_open(const wchar_t* dir) {
+#define LOG_KEEP_SESSIONS 30
+
+static HANDLE open_log_file(const wchar_t* path) {
+    return CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS,
+                       FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+// Deletes the oldest session logs (and their crash dumps) beyond LOG_KEEP_SESSIONS.
+static void prune_old_sessions(const wchar_t* dir) {
+    wchar_t pattern[MAX_PATH];
+    wsprintfW(pattern, L"%s\\session_*.log", dir);
+    wchar_t names[256][64];
+    u32 count = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (count < 256 && lstrlenW(fd.cFileName) < 64) lstrcpynW(names[count++], fd.cFileName, 64);
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+    if (count <= LOG_KEEP_SESSIONS) return;
+    // Names embed the timestamp, so sorting by name sorts by age.
+    for (u32 i = 1; i < count; ++i)
+        for (u32 j = i; j > 0 && lstrcmpW(names[j - 1], names[j]) > 0; --j) {
+            wchar_t tmp[64];
+            lstrcpynW(tmp, names[j], 64);
+            lstrcpynW(names[j], names[j - 1], 64);
+            lstrcpynW(names[j - 1], tmp, 64);
+        }
+    for (u32 i = 0; i + LOG_KEEP_SESSIONS < count; ++i) {
+        wchar_t path[MAX_PATH];
+        wsprintfW(path, L"%s\\%s", dir, names[i]);
+        DeleteFileW(path);
+        lstrcpyW(path + lstrlenW(path) - 4, L".dmp");  // session_X.log -> session_X.dmp
+        DeleteFileW(path);
+    }
+}
+
+// session false is used by --test runs, which only write logs\headless_tests.log.
+static void log_open(const wchar_t* dir, bool session) {
     InitializeSRWLock(&g_log.lock);
     CreateDirectoryW(dir, nullptr);
+    lstrcpynW(g_log.dir, dir, MAX_PATH);
     wchar_t path[MAX_PATH];
-    wsprintfW(path, L"%s\\apoapsis.log", dir);
-    g_log.file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (session) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        wsprintfW(g_log.session_name, L"session_%04u-%02u-%02u_%02u-%02u-%02u", st.wYear, st.wMonth, st.wDay, st.wHour,
+                  st.wMinute, st.wSecond);
+        wsprintfW(path, L"%s\\%s.log", dir, g_log.session_name);
+        g_log.file = open_log_file(path);
+        wsprintfW(path, L"%s\\latest.log", dir);
+        g_log.latest = open_log_file(path);
+        prune_old_sessions(dir);
+    } else {
+        wsprintfW(path, L"%s\\headless_tests.log", dir);
+        g_log.file = open_log_file(path);
+    }
     log_set_sink(engine_log_sink);
     core_set_assert_handler(engine_assert_handler);
 }
@@ -114,9 +174,13 @@ static void log_open(const wchar_t* dir) {
 static void log_close() {
     AcquireSRWLockExclusive(&g_log.lock);
     if (g_log.file && g_log.file != INVALID_HANDLE_VALUE) CloseHandle(g_log.file);
+    if (g_log.latest && g_log.latest != INVALID_HANDLE_VALUE) CloseHandle(g_log.latest);
     g_log.file = nullptr;
+    g_log.latest = nullptr;
     ReleaseSRWLockExclusive(&g_log.lock);
 }
+
+#include "platform/win32_diagnostics.cpp"
 
 // ---------------------------------------------------------------------------------------------
 // Headless tests
@@ -265,8 +329,9 @@ static void draw_engine_hud(f32* y_out, const Renderer* r, const FixedClock* clo
                (unsigned long long)clock->dropped_ticks, paused ? "  PAUSED" : "", load_test ? "  LOAD TEST" : "");
     dd_text(&g_dd, x, y, white, line);
     y += lh;
-    str_format(line, sizeof(line), "%s  |  %s  %ux MSAA  |  %ux%u  |  GPU memory %.1f / %.1f MB", r->phys_props.deviceName,
-               renderer_present_mode_name(r->present_mode), (u32)r->samples, r->extent.width, r->extent.height,
+    str_format(line, sizeof(line), "%s  |  %s, %u images, %u in flight  %ux MSAA  |  %ux%u  |  GPU memory %.1f / %.1f MB",
+               r->phys_props.deviceName, renderer_present_mode_name(r->present_mode), r->image_count, r->frames_in_flight,
+               (u32)r->samples, r->extent.width, r->extent.height,
                mem->bytes_used / (1024.0 * 1024.0), mem->bytes_reserved / (1024.0 * 1024.0));
     dd_text(&g_dd, x, y, grey, line);
     y += lh;
@@ -278,7 +343,7 @@ static void draw_engine_hud(f32* y_out, const Renderer* r, const FixedClock* clo
                    g_tests.seconds * 1000.0);
         dd_text(&g_dd, x, y, green, line);
     } else {
-        str_format(line, sizeof(line), "Tests: %u of %u FAILED -- see logs\\apoapsis.log", g_tests.tests_failed,
+        str_format(line, sizeof(line), "Tests: %u of %u FAILED -- see logs\\latest.log", g_tests.tests_failed,
                    g_tests.tests_run);
         dd_text(&g_dd, x, y, red, line);
     }
@@ -298,7 +363,7 @@ static void draw_engine_hud(f32* y_out, const Renderer* r, const FixedClock* clo
     dd_text(&g_dd, x, y, game->dll ? grey : red, line);
     y += lh;
     dd_text(&g_dd, x, y, grey,
-            "F2 vsync  F5 pause  F6 step tick  F8 load test  F11/Alt+Enter fullscreen  Esc release mouse");
+            "F2 present mode  F3 frames in flight  F5 pause  F6 step tick  F8 load test  F11/Alt+Enter fullscreen  Esc release mouse");
     y += lh;
 
     // Recent warnings / errors, newest last, along the bottom.
@@ -321,16 +386,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
 
     Paths paths;
     find_paths(&paths);
-    log_open(paths.logs);
 
     if (cmdline && wcsstr(cmdline, L"--test")) {
+        log_open(paths.logs, false);
         int code = run_headless_tests();
         log_close();
         return code;
     }
 
+    // Every launch writes logs\session_<date>_<time>.log and logs\latest.log.
+    log_open(paths.logs, true);
+    install_crash_handler();
+    log_system_info(paths.exe_dir, cmdline);
     timeBeginPeriod(1);
-    LOGI("Apoapsis starting (%s build)", APO_BUILD_CONFIG);
     HANDLE test_thread = CreateThread(nullptr, 0, test_thread_proc, &g_tests, 0, nullptr);
 
     // All engine and game memory is reserved up front.
@@ -358,7 +426,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
                        MAX_TEXT_VERTICES)) {
         LOGE("Renderer initialisation failed");
         MessageBoxW(window.hwnd,
-                    L"Vulkan initialisation failed. A GPU with Vulkan 1.3 is required.\nSee logs\\apoapsis.log for details.",
+                    L"Vulkan initialisation failed. A GPU with Vulkan 1.3 is required.\nSee logs\\latest.log for details.",
                     L"Apoapsis", MB_ICONERROR);
         renderer_shutdown(renderer);
         win32_window_destroy(&window);
@@ -398,6 +466,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     }
     tuning_watch_poll(&tuning, &scratch, true, forward_tuning, &forward);
 
+    if (cmdline && wcsstr(cmdline, L"--crash-test")) {
+        // Deliberate access violation to check the crash handler writes a stack and a dump.
+        LOGW("--crash-test: crashing on purpose");
+        volatile int* null_pointer = nullptr;
+        *null_pointer = 1;
+    }
+
     XInputPads pads;
     xinput_init(&pads);
     FixedClock clock;
@@ -409,6 +484,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     f64 frame_ms = 0, fps = 0, fps_accum = 0;
     u32 fps_frames = 0;
     u64 tick_index = 0;
+    u64 frame_count = 0;
+    f64 session_start = last_time;
+    PerfWindow perf;
+    perf_reset(&perf, last_time, 0);
+    const f64 PERF_LOG_SECONDS = 5.0;
 
     while (!window.quit_requested) {
         win32_window_pump(&window);
@@ -417,10 +497,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
         // Engine hotkeys (read from the same accumulator the game uses, without consuming it).
         if (input.frame_pressed[VK_ESCAPE]) win32_set_mouse_capture(&window, false);
         if (input.frame_pressed[VK_F11]) win32_toggle_fullscreen(&window);
-        if (input.frame_pressed[VK_F2]) renderer_set_vsync(renderer, !renderer->vsync);
-        if (input.frame_pressed[VK_F5]) paused = !paused;
-        if (input.frame_pressed[VK_F6]) step_once = true;
-        if (input.frame_pressed[VK_F8]) load_test = !load_test;
+        if (input.frame_pressed[VK_F2]) renderer_cycle_present_mode(renderer);
+        if (input.frame_pressed[VK_F3]) renderer_set_frames_in_flight(renderer, renderer->frames_in_flight == 1 ? 2 : 1);
+        if (input.frame_pressed[VK_F5]) {
+            paused = !paused;
+            LOGI("simulation %s at tick %llu", paused ? "paused" : "resumed", (unsigned long long)tick_index);
+        }
+        if (input.frame_pressed[VK_F6]) {
+            step_once = true;
+            LOGI("single tick step at tick %llu", (unsigned long long)tick_index);
+        }
+        if (input.frame_pressed[VK_F8]) {
+            load_test = !load_test;
+            LOGI("load test %s", load_test ? "on (+60 ms per frame)" : "off");
+        }
         memset(input.frame_pressed, 0, sizeof(input.frame_pressed));
         if (window.resized) {
             renderer_mark_resized(renderer);
@@ -482,6 +572,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
         renderer_draw_frame(renderer, render_frame, &g_dd, window.width, window.height);
         if (window.width == 0 || window.height == 0) Sleep(10);  // minimised
         if (load_test) Sleep(60);                                 // simulate a heavy frame
+        frame_count += 1;
+
+        // Performance summary every few seconds.
+        perf_frame(&perf, frame_ms, ticks);
+        if (now - perf.start >= PERF_LOG_SECONDS) {
+            f64 span = now - perf.start;
+            LOGI("perf: %.0f fps avg | frame ms avg %.3f min %.3f max %.3f | hitches >8ms %u >16ms %u >33ms %u | "
+                 "ticks %u (%.1f/s) dropped %llu | %s, %u image(s), %u frame(s) in flight | gpu mem %.1f/%.1f MB | "
+                 "debug lines %u text verts %u%s",
+                 perf.frames / span, perf.sum_ms / (perf.frames ? perf.frames : 1), perf.min_ms, perf.max_ms,
+                 perf.over_8ms, perf.over_16ms, perf.over_33ms, perf.ticks, perf.ticks / span,
+                 (unsigned long long)(clock.dropped_ticks - perf.dropped_at_start),
+                 renderer_present_mode_name(renderer->present_mode), renderer->image_count, renderer->frames_in_flight,
+                 renderer->mem.bytes_used / (1024.0 * 1024.0), renderer->mem.bytes_reserved / (1024.0 * 1024.0),
+                 g_dd.line_count, g_dd.text_count, g_dd.dropped ? " (debug draw OVERFLOW)" : "");
+            perf_reset(&perf, now, clock.dropped_ticks);
+        }
 
         // Hot reload checks.
         if (now >= next_poll) {
@@ -495,7 +602,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
         }
     }
 
-    LOGI("Shutting down");
+    LOGI("Shutting down (window closed after %.1f s, %llu frames, %llu ticks)", now_seconds() - session_start,
+         (unsigned long long)frame_count, (unsigned long long)tick_index);
     renderer_shutdown(renderer);
     game_module_unload(&game);
     win32_window_destroy(&window);

@@ -53,13 +53,15 @@ set "OUT=%ROOT%\build\%CONFIG%"
 if not exist "%OUT%\shaders" mkdir "%OUT%\shaders"
 
 set COMMON=/nologo /std:c++20 /W4 /WX /EHs-c- /GR- /Zi /FC /utf-8 /permissive- /D_HAS_EXCEPTIONS=0 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS /I"%ROOT%\code" /I"%VULKAN_SDK%\Include"
+set "GITHASH=unknown"
+for /f %%h in ('git -C "%ROOT%" rev-parse --short HEAD 2^>nul') do set "GITHASH=%%h"
 set LFLAGS=/INCREMENTAL:NO /OPT:REF /DEBUG:FULL
 if /I "%CONFIG%"=="release" goto flags_release
-set CFLAGS=%COMMON% /Od /MTd /RTC1 /DAPO_DEBUG=1 /DAPO_BUILD_CONFIG=\"debug\"
+set CFLAGS=%COMMON% /Od /MTd /RTC1 /DAPO_DEBUG=1 /DAPO_BUILD_CONFIG=\"debug\" /DAPO_GIT_HASH=\"%GITHASH%\"
 set GLSLFLAGS=-g
 goto flags_done
 :flags_release
-set CFLAGS=%COMMON% /O2 /Oi /MT /DAPO_DEBUG=0 /DNDEBUG /DAPO_BUILD_CONFIG=\"release\"
+set CFLAGS=%COMMON% /O2 /Oi /MT /DAPO_DEBUG=0 /DNDEBUG /DAPO_BUILD_CONFIG=\"release\" /DAPO_GIT_HASH=\"%GITHASH%\"
 set GLSLFLAGS=-O
 :flags_done
 
@@ -99,7 +101,7 @@ if /I "%TARGET%"=="game" goto done
 
 rem ---- apoapsis.exe ----------------------------------------------------------------------
 :exe
-cl %CFLAGS% "%ROOT%\code\platform\win32_main.cpp" /Fe"%OUT%\apoapsis.exe" /Fo"%OUT%\apoapsis.obj" /Fd"%OUT%\apoapsis_cl.pdb" /link %LFLAGS% /SUBSYSTEM:WINDOWS /PDB:"%OUT%\apoapsis.pdb" user32.lib gdi32.lib winmm.lib "%VULKAN_SDK%\Lib\vulkan-1.lib"
+cl %CFLAGS% "%ROOT%\code\platform\win32_main.cpp" /Fe"%OUT%\apoapsis.exe" /Fo"%OUT%\apoapsis.obj" /Fd"%OUT%\apoapsis_cl.pdb" /link %LFLAGS% /SUBSYSTEM:WINDOWS /PDB:"%OUT%\apoapsis.pdb" user32.lib gdi32.lib winmm.lib advapi32.lib dbghelp.lib "%VULKAN_SDK%\Lib\vulkan-1.lib"
 if errorlevel 1 goto failed
 echo [build] apoapsis.exe ok
 

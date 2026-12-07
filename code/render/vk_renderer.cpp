@@ -313,17 +313,15 @@ static bool create_swapchain(Renderer* r, u32 width, u32 height) {
     VkPresentModeKHR modes[16];
     u32 mode_count = ARRAY_COUNT(modes);
     vkGetPhysicalDeviceSurfacePresentModesKHR(r->phys, r->surface, &mode_count, modes);
+    // FIFO is always supported; fall back to it if the wanted mode is not.
     VkPresentModeKHR present = VK_PRESENT_MODE_FIFO_KHR;
-    if (!r->vsync) {
-        bool mailbox = false, immediate = false;
-        for (u32 i = 0; i < mode_count; ++i) {
-            if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) mailbox = true;
-            if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) immediate = true;
-        }
-        present = mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : immediate ? VK_PRESENT_MODE_IMMEDIATE_KHR : present;
-    }
+    for (u32 i = 0; i < mode_count; ++i)
+        if (modes[i] == r->wanted_present_mode) present = r->wanted_present_mode;
 
-    u32 image_count = caps.minImageCount + 1;
+    // Fewest images that work: every extra image is a frame that can sit queued behind the one
+    // being shown, which is latency. Mailbox needs a third image to have something to replace.
+    u32 image_count = present == VK_PRESENT_MODE_MAILBOX_KHR ? 3 : 2;
+    if (image_count < caps.minImageCount) image_count = caps.minImageCount;
     if (caps.maxImageCount && image_count > caps.maxImageCount) image_count = caps.maxImageCount;
     if (image_count > MAX_SWAPCHAIN_IMAGES) image_count = MAX_SWAPCHAIN_IMAGES;
 
@@ -602,11 +600,11 @@ static bool create_descriptors(Renderer* r) {
     VK_CHECK(vkCreatePipelineLayout(r->device, &pl, nullptr, &r->pipeline_layout));
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, FRAMES_IN_FLIGHT},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MAX_TEXTURES * FRAMES_IN_FLIGHT},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, MAX_FRAMES_IN_FLIGHT},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MAX_TEXTURES * MAX_FRAMES_IN_FLIGHT},
     };
     VkDescriptorPoolCreateInfo pool = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pool.maxSets = FRAMES_IN_FLIGHT;
+    pool.maxSets = MAX_FRAMES_IN_FLIGHT;
     pool.poolSizeCount = ARRAY_COUNT(sizes);
     pool.pPoolSizes = sizes;
     VK_CHECK(vkCreateDescriptorPool(r->device, &pool, nullptr, &r->descriptor_pool));
@@ -622,7 +620,7 @@ static bool create_descriptors(Renderer* r) {
 }
 
 static bool create_frames(Renderer* r) {
-    for (u32 i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+    for (u32 i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         FrameResources* f = &r->frames[i];
         VkCommandPoolCreateInfo pool = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pool.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
@@ -702,7 +700,7 @@ bool renderer_upload_font(Renderer* r, const FontAtlas* font) {
                          (u64)font->width * font->height))
         return false;
     // Texture slot 0 in the bindless table.
-    for (u32 i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+    for (u32 i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         VkDescriptorImageInfo image = {r->sampler, r->font_image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         write.dstSet = r->frames[i].set;
@@ -721,7 +719,8 @@ bool renderer_upload_font(Renderer* r, const FontAtlas* font) {
 bool renderer_init(Renderer* r, Arena* permanent, HINSTANCE instance, HWND hwnd, bool enable_validation,
                    const wchar_t* shader_dir, u32 max_line_vertices, u32 max_text_vertices) {
     memset(r, 0, sizeof(*r));
-    r->vsync = true;
+    r->wanted_present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    r->frames_in_flight = 1;
     r->line_capacity = max_line_vertices;
     r->text_capacity = max_text_vertices;
     lstrcpynW(r->shader_dir, shader_dir, MAX_PATH);
@@ -768,7 +767,7 @@ void renderer_shutdown(Renderer* r) {
         gpu_destroy_buffer(&r->mem, &r->meshes[i].indices);
     }
     gpu_destroy_image(&r->mem, &r->font_image);
-    for (u32 i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+    for (u32 i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         FrameResources* f = &r->frames[i];
         gpu_destroy_buffer(&r->mem, &f->frame_ubo);
         gpu_destroy_buffer(&r->mem, &f->line_vertices);
@@ -799,11 +798,23 @@ void renderer_shutdown(Renderer* r) {
     LOGI("Renderer shut down (validation: %ld errors, %ld warnings)", r->validation_errors, r->validation_warnings);
 }
 
-void renderer_set_vsync(Renderer* r, bool vsync) {
-    if (r->vsync != vsync) {
-        r->vsync = vsync;
-        r->swapchain_dirty = true;
-    }
+void renderer_cycle_present_mode(Renderer* r) {
+    r->wanted_present_mode = r->wanted_present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? VK_PRESENT_MODE_FIFO_KHR
+                             : r->wanted_present_mode == VK_PRESENT_MODE_FIFO_KHR   ? VK_PRESENT_MODE_MAILBOX_KHR
+                                                                                     : VK_PRESENT_MODE_IMMEDIATE_KHR;
+    r->swapchain_dirty = true;
+}
+
+void renderer_set_frames_in_flight(Renderer* r, u32 count) {
+    if (count < 1) count = 1;
+    if (count > MAX_FRAMES_IN_FLIGHT) count = MAX_FRAMES_IN_FLIGHT;
+    if (count == r->frames_in_flight) return;
+    // Drain the GPU so every frame slot's fence and staging space is free before re-slotting.
+    vkDeviceWaitIdle(r->device);
+    for (u32 i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) ring_retire_frame(&r->uploader.ring, i);
+    r->frames_in_flight = count;
+    r->frame_slot = 0;
+    LOGI("Frames in flight: %u", count);
 }
 
 void renderer_mark_resized(Renderer* r) { r->swapchain_dirty = true; }
@@ -997,6 +1008,6 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
     else if (presented != VK_SUCCESS)
         LOGE("vkQueuePresentKHR failed (%d)", (int)presented);
 
-    r->frame_slot = (r->frame_slot + 1) % FRAMES_IN_FLIGHT;
+    r->frame_slot = (r->frame_slot + 1) % r->frames_in_flight;
     r->frame_number += 1;
 }

@@ -12,7 +12,7 @@ static Win32Window* g_window;  // the WndProc needs to reach the one window
 void win32_set_mouse_capture(Win32Window* w, bool capture) {
     if (capture == w->mouse_captured) return;
     w->mouse_captured = capture;
-    if (capture) {
+    LOGI("input: mouse %s", capture ? "captured" : "released");    if (capture) {
         RECT rc;
         GetClientRect(w->hwnd, &rc);
         MapWindowPoints(w->hwnd, nullptr, (POINT*)&rc, 2);
@@ -38,14 +38,15 @@ void win32_toggle_fullscreen(Win32Window* w) {
             SetWindowPos(w->hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
                          mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
             w->fullscreen = true;
-        }
+            LOGI("window: borderless fullscreen %ldx%ld", mi.rcMonitor.right - mi.rcMonitor.left,
+                 mi.rcMonitor.bottom - mi.rcMonitor.top);        }
     } else {
         SetWindowLongW(w->hwnd, GWL_STYLE, (LONG)(style | WS_OVERLAPPEDWINDOW));
         SetWindowPlacement(w->hwnd, &w->windowed_placement);
         SetWindowPos(w->hwnd, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         w->fullscreen = false;
-    }
+        LOGI("window: windowed");    }
     if (w->mouse_captured) {
         // Re-clip to the new client rectangle.
         w->mouse_captured = false;
@@ -69,7 +70,12 @@ static void handle_raw_input(Win32Window* w, HRAWINPUT handle) {
 static void handle_key(Win32Window* w, WPARAM vk, LPARAM lparam, bool down) {
     bool was_down = (lparam & (1 << 30)) != 0;
     if (down && was_down) return;  // auto-repeat
-    u32 code = (u32)vk;
+    // Every key press and release goes in the session log so a playtest can be reconstructed.
+    wchar_t wname[64];
+    char name[64];
+    if (!GetKeyNameTextW((LONG)lparam, wname, 64)) wsprintfW(wname, L"vk 0x%02X", (u32)vk);
+    WideCharToMultiByte(CP_UTF8, 0, wname, -1, name, sizeof(name), nullptr, nullptr);
+    LOGI("input: key %s %s", name, down ? "down" : "up");    u32 code = (u32)vk;
     // Split generic modifier codes into left/right using the scan code / extended bit, but
     // also keep the generic code so either works.
     if (code == VK_SHIFT) {
@@ -94,21 +100,22 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
             PostQuitMessage(0);
             return 0;
         case WM_SIZE: {
+            if (wparam == SIZE_MINIMIZED) LOGI("window: minimised");
+            else if (w->width == 0 && LOWORD(lparam) != 0) LOGI("window: restored");
             w->width = LOWORD(lparam);
-            w->height = HIWORD(lparam);
-            w->resized = true;
+            w->height = HIWORD(lparam);            w->resized = true;
             return 0;
         }
         case WM_DPICHANGED: {
             w->dpi = HIWORD(wparam);
-            const RECT* suggested = (const RECT*)lparam;
+            LOGI("window: DPI changed to %u (%u%%)", w->dpi, w->dpi * 100 / 96);            const RECT* suggested = (const RECT*)lparam;
             SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
                          suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
             return 0;
         }
         case WM_ACTIVATEAPP:
             w->focused = wparam != 0;
-            if (!w->focused) {
+            LOGI("window: %s focus", w->focused ? "gained" : "lost");            if (!w->focused) {
                 win32_set_mouse_capture(w, false);
                 input_release_all(w->input);
             }
@@ -141,16 +148,16 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                 win32_set_mouse_capture(w, true);
                 return 0;  // the capturing click is not a game click
             }
-            input_key_event(w->input, VK_LBUTTON, msg == WM_LBUTTONDOWN);
-            return 0;
+            LOGI("input: left mouse %s", msg == WM_LBUTTONDOWN ? "down" : "up");
+            input_key_event(w->input, VK_LBUTTON, msg == WM_LBUTTONDOWN);            return 0;
         case WM_RBUTTONDOWN:
         case WM_RBUTTONUP:
-            input_key_event(w->input, VK_RBUTTON, msg == WM_RBUTTONDOWN);
-            return 0;
+            LOGI("input: right mouse %s", msg == WM_RBUTTONDOWN ? "down" : "up");
+            input_key_event(w->input, VK_RBUTTON, msg == WM_RBUTTONDOWN);            return 0;
         case WM_MBUTTONDOWN:
         case WM_MBUTTONUP:
-            input_key_event(w->input, VK_MBUTTON, msg == WM_MBUTTONDOWN);
-            return 0;
+            LOGI("input: middle mouse %s", msg == WM_MBUTTONDOWN ? "down" : "up");
+            input_key_event(w->input, VK_MBUTTON, msg == WM_MBUTTONDOWN);            return 0;
         case WM_XBUTTONDOWN:
         case WM_XBUTTONUP:
             input_key_event(w->input, GET_XBUTTON_WPARAM(wparam) == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2,

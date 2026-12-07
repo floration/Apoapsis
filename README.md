@@ -36,9 +36,14 @@ Every build also runs the headless test suite (`apoapsis.exe --test`), and every
 | Space, Ctrl / triggers | up, down |
 | Shift / left stick click | fly faster |
 | F11 or Alt+Enter | borderless fullscreen |
-| F2 | toggle vsync (FIFO / mailbox) |
+| F2 | cycle present mode: IMMEDIATE (default, uncapped, lowest latency, may tear) / FIFO (vsync) / MAILBOX |
+| F3 | frames in flight: 1 (default, lowest latency) or 2 (more throughput, one frame more latency) |
 | F5, F6 | pause the simulation, step one tick |
 | F8 | load test: adds 60 ms per frame to show the tick loop never spirals |
+
+## Logs
+
+Every launch writes `logs\session_<date>_<time>.log` and a copy at `logs\latest.log` (the newest 30 sessions are kept). A session log has the build and commit, OS, CPU, RAM, displays and GPU; the test results; every Vulkan validation message; every key and mouse-button press, focus, resize, fullscreen and hotkey change; hot reloads; a performance summary every 5 seconds (fps, frame-time min/avg/max, hitches, ticks, dropped ticks, present mode, GPU memory); a gameplay snapshot every 5 seconds; and the shutdown summary. If the game crashes, the log ends with a symbolised call stack and a `.dmp` minidump is written next to it (`apoapsis.exe --crash-test` checks this). `apoapsis.exe --test` writes `logs\headless_tests.log`.
 
 ## Hot reload
 

@@ -8,7 +8,7 @@
 #include "render/debug_draw.h"
 #include "render/vk_memory.h"
 
-#define FRAMES_IN_FLIGHT 2
+#define MAX_FRAMES_IN_FLIGHT 2
 #define MAX_SWAPCHAIN_IMAGES 8
 #define MAX_TEXTURES 1024
 #define SHADER_COUNT 6
@@ -50,7 +50,8 @@ struct Renderer {
     VkImage images[MAX_SWAPCHAIN_IMAGES];
     VkImageView image_views[MAX_SWAPCHAIN_IMAGES];
     VkSemaphore render_done[MAX_SWAPCHAIN_IMAGES];
-    bool vsync;
+    VkPresentModeKHR wanted_present_mode;  // IMMEDIATE by default (lowest latency, may tear)
+    u32 frames_in_flight;                  // 1 by default: the CPU never runs ahead of the GPU
     bool swapchain_dirty;
 
     VkSampleCountFlagBits samples;
@@ -62,7 +63,7 @@ struct Renderer {
     Uploader uploader;
     Arena scratch;
 
-    FrameResources frames[FRAMES_IN_FLIGHT];
+    FrameResources frames[MAX_FRAMES_IN_FLIGHT];
     u32 frame_slot;
     u64 frame_number;
 
@@ -91,7 +92,9 @@ bool renderer_init(Renderer* r, Arena* permanent, HINSTANCE instance, HWND hwnd,
 void renderer_shutdown(Renderer* r);
 
 bool renderer_upload_font(Renderer* r, const FontAtlas* font);
-void renderer_set_vsync(Renderer* r, bool vsync);
+// Cycles IMMEDIATE -> FIFO (vsync) -> MAILBOX.
+void renderer_cycle_present_mode(Renderer* r);
+void renderer_set_frames_in_flight(Renderer* r, u32 count);
 void renderer_mark_resized(Renderer* r);
 // Recompiled SPIR-V on disk is picked up here (pipelines rebuilt; old ones kept on failure).
 void renderer_check_shader_reload(Renderer* r);

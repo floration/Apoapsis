@@ -253,6 +253,13 @@ static void tick(GameMemory* memory, const TickInput* in) {
     f32 k = 1.0f - std::exp(-c.fly_accel * dt);
     s->cam_vel = lerp(s->cam_vel, target_vel, k);
     s->cam_pos += s->cam_vel * dt;
+
+    // A gameplay snapshot every 5 seconds of simulation, for the session log.
+    if (s->ticks % 640 == 0) {
+        LOGI("game: tick %llu  cam pos %.2f %.2f %.2f  speed %.2f m/s  yaw %.1f pitch %.1f deg  pad %s",
+             (unsigned long long)s->ticks, s->cam_pos.x, s->cam_pos.y, s->cam_pos.z, length(s->cam_vel),
+             rad_to_deg(s->yaw), rad_to_deg(s->pitch), in->pad.connected ? "connected" : "none");
+    }
 }
 
 static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
