@@ -193,6 +193,18 @@ static void set_fallback_tuning(GameState* s) {
     m.snap_full_speed = 8;
     m.snap_zero_speed = 16;
     m.void_time_s = 1.0f;
+    m.spin_duration = 0.35f;
+    m.spin_cooldown = 0.45f;
+    m.spin_boost = 6.0f;
+    m.pound_hang = 0.12f;
+    m.pound_speed = 30.0f;
+    m.pound_bounce = 1.4f;
+    m.wallrun_time = 1.2f;
+    m.wallrun_min_speed = 5.0f;
+    m.wallrun_gravity = 0.15f;
+    m.wall_jump_out = 7.0f;
+    m.wall_jump_up = 8.0f;
+    m.mantle_reach = 0.6f;
 }
 
 static void set_replay_msg(GameState* s, const char* msg) {
@@ -381,6 +393,18 @@ static void on_tuning(GameMemory* memory, const char* file, const char* text, u6
             {"snap_full_speed", &m->snap_full_speed},
             {"snap_zero_speed", &m->snap_zero_speed},
             {"void_time_s", &m->void_time_s},
+            {"spin_duration", &m->spin_duration},
+            {"spin_cooldown", &m->spin_cooldown},
+            {"spin_boost", &m->spin_boost},
+            {"pound_hang", &m->pound_hang},
+            {"pound_speed", &m->pound_speed},
+            {"pound_bounce", &m->pound_bounce},
+            {"wallrun_time", &m->wallrun_time},
+            {"wallrun_min_speed", &m->wallrun_min_speed},
+            {"wallrun_gravity", &m->wallrun_gravity},
+            {"wall_jump_out", &m->wall_jump_out},
+            {"wall_jump_up", &m->wall_jump_up},
+            {"mantle_reach", &m->mantle_reach},
         };
         apply_tuning(s, file, text, len, b, ARRAY_COUNT(b));
         m->capsule_radius = clampf(m->capsule_radius, 0.05f, 2.0f);
@@ -443,6 +467,8 @@ static PlayerCmd build_cmd(GameState* s, const TickInput* in) {
     if (s->move.wheel_jump > 0.5f && in->mouse_wheel != 0.0f && in->mouse_captured) cmd.pressed |= BTN_JUMP;
     if (in->key_pressed[KEY_CONTROL] || in->key_pressed['C'] || (in->pad.pressed & PAD_B)) cmd.pressed |= BTN_CROUCH;
     if (in->key_pressed['R'] || (in->pad.pressed & PAD_Y)) cmd.pressed |= BTN_RESPAWN;
+    if (in->key_pressed['E'] || in->key_pressed[0x02] || (in->pad.pressed & PAD_X)) cmd.pressed |= BTN_SPIN;  // E / right mouse
+    if (in->key_pressed['Q'] || (in->pad.pressed & PAD_RIGHT_SHOULDER)) cmd.pressed |= BTN_POUND;
     return cmd;
 }
 
@@ -595,6 +621,10 @@ static void movement_sound_events(GameState* s, f32 dt, f32 vup_before, bool gro
     }
     if (s->dbg.respawned) return;
     if (s->dbg.jumped) queue_sound(s, SOUND_JUMP, p.pos, 0.5f, 0.95f + 0.02f * (f32)(p.jumps % 5));
+    if (s->dbg.spun) queue_sound(s, SOUND_LAUNCH, p.pos + p.up, 0.35f, 2.2f);
+    if (s->dbg.wall_jumped) queue_sound(s, SOUND_JUMP, p.pos, 0.55f, 1.25f);
+    if (s->dbg.mantled) queue_sound(s, SOUND_STEP, p.pos, 0.5f, 0.8f);
+    if (s->dbg.pound_landed) queue_sound(s, SOUND_LAND, p.pos, 1.0f, 0.7f);
     if (s->dbg.jumped && s->hop_chain > chain_before && chain_before > 0 && s->last_hop_gain > 0.0f)
         queue_sound(s, SOUND_HOP, p.pos + p.up * 1.0f, 0.22f, 1.0f + 0.04f * (f32)(s->hop_chain < 10 ? s->hop_chain : 10));
     if (s->dbg.landed && !grounded_before) {
@@ -1095,7 +1125,7 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
     str_format(text, sizeof(text),
                "%s  |  %s  |  %s  |  speed %.2f m/s  max %.2f  vertical %+.2f  |  jumps %u  respawns %u\n"
                "pos %.2f %.2f %.2f  |  %s  |  game.dll load #%u  state %.1f MB  |  tuning %u events, last %s: %s\n"
-               "WASD move  Space/wheel jump  Ctrl/C crouch (slide at speed)  R respawn  N noclip  F4 overlay  "
+               "WASD move  Space/wheel jump  Ctrl/C crouch (slide at speed)  E/RMB spin  Q ground pound  R respawn  N noclip  F4 overlay  "
                "F7 save replay  F9 instant replay  Shift+F9 play saved  M switch map",
                map_name(s->map_id), mode, state_name(&p), speed, s->max_speed, dot(p.vel, p.up), p.jumps, p.respawns, p.pos.x, p.pos.y,
                p.pos.z, rec, s->load_count, (f64)sizeof(GameState) / (1024.0 * 1024.0), s->tuning_events,

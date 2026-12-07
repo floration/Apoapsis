@@ -68,6 +68,12 @@ struct MoveCtx {
     f32 r, skin, walk_cos, overbounce;
     vec3 up;
     PlayerDebug* dbg;
+    struct MoveHits* hits;  // walls touched this tick (for wall-run, wall-jump, mantle)
+};
+
+struct MoveHits {
+    bool wall;
+    vec3 wall_normal;
 };
 
 static Capsule capsule_at(const MoveCtx* c, vec3 pos, f32 height) {
@@ -107,6 +113,10 @@ static bool overlaps(const MoveCtx* c, vec3 pos, f32 height) {
 }
 
 static void note_contact(const MoveCtx* c, const SweepHit& h) {
+    if (c->hits && absf(dot(h.normal, c->up)) < 0.35f) {
+        c->hits->wall = true;
+        c->hits->wall_normal = h.normal;
+    }
     PlayerDebug* d = c->dbg;
     if (!d || d->contact_count >= PLAYER_DEBUG_CONTACTS) return;
     d->contact_pos[d->contact_count] = h.point;
@@ -374,6 +384,8 @@ void player_tick_world(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m
     c.overbounce = m->overbounce;
     c.up = up;
     c.dbg = dbg;
+    MoveHits hits = {};
+    c.hits = &hits;
     if (dbg) dbg->candidates = c.n;
 
     for (u32 i = 0; i < 4; ++i) {
@@ -405,6 +417,25 @@ void player_tick_world(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m
         if (try_uncrouch(&c, s, stand_h, grounded)) s->flags &= ~(PF_CROUCHED | PF_SLIDING);
     }
     bool crouched = (s->flags & PF_CROUCHED) != 0;
+
+    // Spin (one upward boost per airtime) and ground pound (air only).
+    s->spin_time = maxf(s->spin_time - dt, 0.0f);
+    s->spin_cooldown = maxf(s->spin_cooldown - dt, 0.0f);
+    if ((cmd->pressed & BTN_SPIN) && s->spin_cooldown <= 0.0f && !(s->flags & PF_POUND)) {
+        s->spin_time = m->spin_duration;
+        s->spin_cooldown = m->spin_cooldown;
+        if (!grounded && !(s->flags & PF_SPIN_USED)) {
+            f32 v_up = dot(s->vel, up);
+            if (v_up < m->spin_boost) s->vel += up * (m->spin_boost - v_up);
+            s->flags |= PF_SPIN_USED;
+        }
+        if (dbg) dbg->spun = true;
+    }
+    if ((cmd->pressed & BTN_POUND) && !grounded && !(s->flags & PF_POUND)) {
+        s->flags |= PF_POUND;
+        s->flags &= ~PF_WALLRUN;
+        s->pound_time = 0.0f;
+    }
 
     // Wish direction in the tangent plane, from yaw in the view frame.
     quat yaw_q = s->frame * quat_axis_angle(V3(0, 1, 0), s->yaw);
@@ -438,14 +469,92 @@ void player_tick_world(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m
             s->vel = normalize_or_zero(reject_from(s->vel, n)) * sp;
         }
     } else {
-        if (s->jump_buffer > 0.0f && !(s->flags & PF_JUMPED) && s->air_time <= m->coyote_time_s) do_jump(s, m, dbg);
+        bool near_wall = s->wall_age < 0.1f;
+        if (s->jump_buffer > 0.0f && near_wall && !(s->flags & PF_POUND) && (s->flags & PF_JUMPED || s->air_time > m->coyote_time_s)) {
+            // Wall-jump: keep the speed along the wall, kick off it and up.
+            vec3 n = s->wall_normal;
+            vec3 along = reject_from(reject_from(s->vel, up), n);
+            s->vel = along + n * m->wall_jump_out + up * m->wall_jump_up;
+            s->flags &= ~PF_WALLRUN;
+            s->flags |= PF_JUMPED;
+            s->jump_buffer = 0.0f;
+            s->jumps += 1;
+            s->wall_age = 1.0f;  // not the same wall again straight away
+            if (dbg) dbg->wall_jumped = true;
+        } else if (s->jump_buffer > 0.0f && !(s->flags & PF_JUMPED) && s->air_time <= m->coyote_time_s) {
+            do_jump(s, m, dbg);
+        }
+        // Wall-run: in the air, holding forward along a wall fast enough.
+        f32 along_speed = length(reject_from(reject_from(s->vel, up), s->wall_normal));
+        bool can_run = s->wall_age < 0.05f && cmd->move_fwd > 0.1f && along_speed >= m->wallrun_min_speed &&
+                       s->wallrun_used < m->wallrun_time && !(s->flags & PF_POUND);
+        if (can_run) s->flags |= PF_WALLRUN;
+        else s->flags &= ~PF_WALLRUN;
     }
-    if (airborne) accelerate(&s->vel, wish_dir, wish_speed, minf(wish_speed, m->air_wish_speed_cap), m->air_accel, dt);
+    bool pounding = (s->flags & PF_POUND) != 0;
+    bool wallrun = (s->flags & PF_WALLRUN) != 0;
+    if (airborne && !pounding) accelerate(&s->vel, wish_dir, wish_speed, minf(wish_speed, m->air_wish_speed_cap), m->air_accel, dt);
+    if (pounding) {
+        // Hang for a moment, then slam straight down.
+        s->pound_time += dt;
+        s->vel = s->pound_time < m->pound_hang ? V3(0, 0, 0) : -up * m->pound_speed;
+    }
+    vec3 g_eff = pounding ? V3(0, 0, 0) : g;
+    if (wallrun) {
+        s->wallrun_used += dt;
+        g_eff = g * m->wallrun_gravity;
+        f32 v_up = dot(s->vel, up);
+        if (v_up < -2.0f) s->vel -= up * (v_up + 2.0f);  // don't slide down the wall fast
+        s->vel -= s->wall_normal * (2.0f * dt);          // lean into the wall to stay on it
+    }
 
     // 4. Gravity and the move.
-    if (airborne) s->vel += g * (0.5f * dt);
+    if (airborne) s->vel += g_eff * (0.5f * dt);
+    vec3 before_move = s->pos;
     step_slide_move(&c, s, m, dt, !airborne);
-    if (airborne) s->vel += g * (0.5f * dt);
+    if (airborne) s->vel += g_eff * (0.5f * dt);
+    if (airborne && !hits.wall && s->wall_age < 0.2f) {
+        // Still beside the wall? A short probe keeps a wall-run attached while moving parallel to it.
+        SweepHit hp = sweep(&c, s->pos, s->height, -s->wall_normal * 0.06f);
+        if (hp.hit && absf(dot(hp.normal, up)) < 0.35f) {
+            hits.wall = true;
+            hits.wall_normal = hp.normal;
+        }
+    }
+    if (airborne && hits.wall) {
+        s->wall_normal = hits.wall_normal;
+        s->wall_age = 0.0f;
+    } else {
+        s->wall_age += dt;
+    }
+    // Mantle: in the air, pushing forward into a wall whose top is within reach above the head.
+    if (airborne && !pounding && hits.wall && cmd->move_fwd > 0.1f && dot(-hits.wall_normal, fwd) > 0.5f &&
+        dot(s->vel, up) > -8.0f) {
+        vec3 into = normalize_or_zero(reject_from(-hits.wall_normal, up));
+        f32 rise = s->height + m->mantle_reach;
+        SweepHit hu = sweep(&c, s->pos, s->height, up * rise);
+        if (!hu.hit && !hu.start_solid) {
+            vec3 p = s->pos + up * rise;
+            vec3 fd = into * (c.r + 0.35f);
+            SweepHit hf = sweep(&c, p, s->height, fd);
+            if (!hf.hit) {
+                p += fd;
+                vec3 dd = -up * (rise + 0.05f);
+                SweepHit hd = sweep(&c, p, s->height, dd);
+                if (hd.hit && !hd.start_solid && dot(hd.normal, up) >= c.walk_cos) {
+                    vec3 land = move_to_hit(p, dd, hd, c.skin);
+                    f32 gain = dot(land - before_move, up);
+                    if (gain > m->step_height && gain <= rise) {
+                        s->pos = land;
+                        s->eye -= gain;  // the view climbs smoothly
+                        s->vel = into * 3.0f;
+                        s->flags &= ~(PF_WALLRUN | PF_JUMPED);
+                        if (dbg) dbg->mantled = true;
+                    }
+                }
+            }
+        }
+    }
 
     // 5. Ground check, swept along -up. While walking it reaches ground_snap_distance down so
     //    stairs and slopes keep you on the ground. The sweep always reaches at least a radius
@@ -491,7 +600,19 @@ void player_tick_world(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m
         if (body_now >= 0) s->vel -= kin_point_velocity(&kin->b[body_now], s->pos);
     }
     s->ground_body = body_now;
+    if (on_ground && (s->flags & PF_POUND)) {
+        // Ground pound landing: bounce if jump is held.
+        s->flags &= ~PF_POUND;
+        if (dbg) dbg->pound_landed = true;
+        if (cmd->buttons & BTN_JUMP) {
+            s->vel = reject_from(s->vel, up) + up * (m->jump_velocity * m->pound_bounce);
+            on_ground = false;
+            s->flags |= PF_JUMPED;
+        }
+    }
     if (on_ground) {
+        s->flags &= ~(PF_WALLRUN | PF_SPIN_USED);
+        s->wallrun_used = 0.0f;
         f32 drop = dot(before - s->pos, up);
         if (drop > 3.0f * c.skin && !airborne) {
             s->eye += drop;  // stepping down: the view eases down after the feet
