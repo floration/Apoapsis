@@ -57,6 +57,22 @@ Levels are made in Blender and exported as glTF binary (`.glb`) into `assets_src
 - Empties with custom properties are gameplay data: `apo_spawn = 1` (player start, facing the empty's -Y); `apo_gravity` = `point` / `inverted` / `planar` / `line` / `ring` / `box` / `directional` with `apo_radius`, `apo_strength`, `apo_priority`, `apo_blend`, `apo_length` (the empty's scale is the half size of planar, directional and box fields).
 - A cube with `apo_motion = "slide"` (`apo_axis`, `apo_amplitude`, `apo_period`) or `"spin"` (`apo_axis`, `apo_rate`) is a moving platform.
 - `code/tools/blender/make_orbit_level.py` builds the test level "orbit" and shows all of the above: `blender -b --factory-startup --python code/tools/blender/make_orbit_level.py -- assets_src/levels/orbit.glb`
+## Live level editing (play_live.bat)
+
+`play_live.bat` starts the game with `--live`: once a second it saves a screenshot of the game's own
+frame (read back from the GPU, never the desktop) to `live\shots\` with the player pose in a
+`.txt` beside it, and keeps `live\player.txt` current. The title bar says LIVE EDIT while it runs.
+
+Claude works the other end: `code	ools\live\live_take.ps1` collects each batch of 10 shots
+(older unread shots are deleted), Claude reviews them, keeps running notes in `live
+otes.md` and
+edits the level with `code	ools\live\live_edit.ps1`, which runs
+`code	oolslender\live_apply.py` in headless Blender. The game re-bakes and reloads the level in
+place within a second. The edit script refuses anything within 4 m of the player or the spawn,
+any gravity change that would act on the player right now, and more than 8 edits at once. Every
+version of the level is kept in `live\history\`; `live_edit.ps1 -Ops undo` steps back one.
+Everything under `live\` is local and ignored by git.
+
 ## Logs
 
 Every launch writes `logs\session_<date>_<time>.log` and a copy at `logs\latest.log` (the newest 30 sessions are kept). A session log has the build and commit, OS, CPU, RAM, displays and GPU; the test results; every Vulkan validation message; every key and mouse-button press, focus, resize, fullscreen and hotkey change; hot reloads; a performance summary every 5 seconds (fps, frame-time min/avg/max, hitches, ticks, dropped ticks, present mode, GPU memory); a gameplay snapshot every 5 seconds; and the shutdown summary. If the game crashes, the log ends with a symbolised call stack and a `.dmp` minidump is written next to it (`apoapsis.exe --crash-test` checks this). `apoapsis.exe --test` writes `logs\headless_tests.log`.
