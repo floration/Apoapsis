@@ -3,7 +3,7 @@
 #   - meshes are level geometry (collision too, unless the object has apo_collide = 0);
 #     the material's Base Color is the colour, the material property apo_checker the checker;
 #   - empties with custom properties are gameplay data:
-#       apo_spawn = 1                      the player start (faces the empty's -Y in Blender)
+#       apo_spawn = 1                      the player start (faces the empty's +Y in Blender)
 #       apo_gravity = "point" | "inverted" | "planar" | "line" | "ring" | "box" | "directional"
 #         apo_radius, apo_strength, apo_priority, apo_blend, apo_length
 #         the empty's scale is the half size of planar / directional / box fields

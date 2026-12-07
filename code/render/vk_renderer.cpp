@@ -380,6 +380,8 @@ static bool create_swapchain(Renderer* r, u32 width, u32 height) {
     info.imageExtent = extent;
     info.imageArrayLayers = 1;
     info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    r->swap_can_copy = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.preTransform = caps.currentTransform;
     info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -1123,6 +1125,7 @@ void renderer_shutdown(Renderer* r) {
     if (r->set_layout) vkDestroyDescriptorSetLayout(r->device, r->set_layout, nullptr);
     destroy_swapchain_resources(r);
     if (r->swapchain) vkDestroySwapchainKHR(r->device, r->swapchain, nullptr);
+    gpu_destroy_buffer(&r->mem, &r->capture_buffer);
     uploader_shutdown(&r->uploader, &r->mem);
     gpu_memory_shutdown(&r->mem);
     vkDestroyDevice(r->device, nullptr);
@@ -1199,6 +1202,51 @@ bool renderer_begin_frame(Renderer* r, u32 width, u32 height) {
     r->acquire_suboptimal = acquire == VK_SUBOPTIMAL_KHR;
     r->frame_open = true;
     return true;
+}
+
+// Live-edit screenshots ------------------------------------------------------------------------
+
+// Decides whether this frame copies the swapchain image back, sizing the host buffer first.
+static bool capture_begin(Renderer* r) {
+    if (!r->capture_requested || r->capture_pending) return false;
+    r->capture_requested = false;
+    bool bgr = r->swap_format == VK_FORMAT_B8G8R8A8_UNORM || r->swap_format == VK_FORMAT_B8G8R8A8_SRGB;
+    bool rgb = r->swap_format == VK_FORMAT_R8G8B8A8_UNORM || r->swap_format == VK_FORMAT_R8G8B8A8_SRGB;
+    if (!r->swap_can_copy || (!bgr && !rgb)) {
+        if (!r->capture_warned) LOGW("screenshots: swapchain format %d cannot be copied back; capture disabled", (int)r->swap_format);
+        r->capture_warned = true;
+        return false;
+    }
+    u64 bytes = (u64)r->extent.width * r->extent.height * 4;
+    if (r->capture_buffer.size < bytes) {
+        gpu_destroy_buffer(&r->mem, &r->capture_buffer);  // not in use: no capture is pending
+        if (!gpu_create_buffer(&r->mem, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                               &r->capture_buffer) ||
+            !r->capture_buffer.alloc.mapped) {
+            if (!r->capture_warned) LOGW("screenshots: could not allocate a %.1f MB readback buffer", bytes / 1048576.0);
+            r->capture_warned = true;
+            gpu_destroy_buffer(&r->mem, &r->capture_buffer);
+            return false;
+        }
+    }
+    r->capture_pending = true;
+    r->capture_slot = r->frame_slot;
+    r->capture_width = r->extent.width;
+    r->capture_height = r->extent.height;
+    r->capture_bgr = bgr;
+    return true;
+}
+
+void renderer_request_capture(Renderer* r) { r->capture_requested = true; }
+
+const u8* renderer_take_capture(Renderer* r, u32* width, u32* height, bool* bgr) {
+    if (!r->capture_pending || !renderer_slot_done(r, r->capture_slot)) return nullptr;
+    r->capture_pending = false;
+    *width = r->capture_width;
+    *height = r->capture_height;
+    *bgr = r->capture_bgr;
+    return r->capture_buffer.alloc.mapped;
 }
 
 void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw* dd) {
@@ -1454,9 +1502,33 @@ void renderer_draw_frame(Renderer* r, const RenderFrame* frame, const DebugDraw*
         }
         vkCmdEndRendering(cmd);
     }
-    image_barrier(cmd, swap_image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                  VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0);    vkEndCommandBuffer(cmd);
+    if (capture_begin(r)) {
+        // Live-edit screenshot: copy the finished swapchain image (tonemapped, with the HUD) to
+        // the host buffer, then hand the image to present as usual.
+        image_barrier(cmd, swap_image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkBufferImageCopy region = {};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {r->extent.width, r->extent.height, 1};
+        vkCmdCopyImageToBuffer(cmd, swap_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r->capture_buffer.buffer, 1, &region);
+        VkMemoryBarrier2 host = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        host.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        host.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &host;
+        vkCmdPipelineBarrier2(cmd, &dep);
+        image_barrier(cmd, swap_image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_COPY_BIT, 0, VK_PIPELINE_STAGE_2_NONE, 0);
+    } else {
+        image_barrier(cmd, swap_image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0);
+    }
+    vkEndCommandBuffer(cmd);
 
     VkSemaphoreSubmitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     wait.semaphore = f->image_acquired;

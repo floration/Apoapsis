@@ -105,6 +105,16 @@ struct Renderer {
     u32 line_capacity;
     u32 text_capacity;
 
+    // Live-edit screenshots (--live): one swapchain image copied to a host buffer after a frame.
+    bool capture_requested;
+    bool capture_pending;  // copy recorded; done when capture_slot's fence signals
+    bool capture_warned;
+    bool swap_can_copy;
+    u32 capture_slot;
+    u32 capture_width, capture_height;
+    bool capture_bgr;
+    GpuBuffer capture_buffer;
+
     volatile long validation_errors;
     volatile long validation_warnings;
 };
@@ -134,5 +144,11 @@ void renderer_present(Renderer* r);
 void renderer_wait_last_frame(Renderer* r);
 bool renderer_slot_done(Renderer* r, u32 slot);
 void renderer_wait_slot(Renderer* r, u32 slot);
+
+// Live-edit screenshots: asks for the next drawn frame to be copied back (ignored while one is
+// in flight). renderer_take_capture returns its pixels once the GPU is done (4 bytes per pixel,
+// rows tightly packed, B,G,R,A when *bgr else R,G,B,A), or null; valid until the next request.
+void renderer_request_capture(Renderer* r);
+const u8* renderer_take_capture(Renderer* r, u32* width, u32* height, bool* bgr);
 
 const char* renderer_present_mode_name(VkPresentModeKHR mode);

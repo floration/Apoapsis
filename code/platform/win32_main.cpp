@@ -201,6 +201,7 @@ static void log_close() {
 
 #include "platform/win32_diagnostics.cpp"
 #include "platform/win32_pacing.cpp"
+#include "platform/win32_live.cpp"
 
 static FramePacer g_pacer;
 
@@ -701,6 +702,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     }
 
     window.resized = false;  // the swapchain was just created at the current size
+    if (cmdline && wcsstr(cmdline, L"--live")) live_start(paths.root, window.hwnd);
     g_audio = audio_init(&permanent);
     dd_init(&g_dd, &permanent, MAX_LINE_VERTICES, MAX_TEXT_VERTICES);
     FontAtlas font = {};
@@ -916,7 +918,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
             perf_motion(&perf, (f64)(latch_qpc.QuadPart - pending_motion_since) * 1000.0 / (f64)g_qpc_freq.QuadPart);
             pending_motion_since = 0;
         }
+        live_before_draw(renderer, render_frame, (f32)fps, now, drawing);
         if (drawing) renderer_draw_frame(renderer, render_frame, &g_dd);
+        live_after_draw(renderer);
         if (drawing) {
             LARGE_INTEGER submitted;
             QueryPerformanceCounter(&submitted);
@@ -968,6 +972,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     LOGI("Shutting down (window closed after %.1f s, %llu frames, %llu ticks)", now_seconds() - session_start,
          (unsigned long long)frame_count, (unsigned long long)tick_index);
     raw_mouse_stop(&raw_mouse);
+    live_stop();
     audio_shutdown(g_audio);
     g_audio = nullptr;
     scanline_close(&g_pacer.clock);

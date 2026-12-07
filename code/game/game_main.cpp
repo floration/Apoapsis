@@ -222,7 +222,7 @@ static void init_state(GameState* s) {
     s->layout_version = GAME_STATE_LAYOUT;
     set_fallback_tuning(s);
     s->tick_dt = 0.001f;
-    s->map_id = MAP_ORBIT;  // M4: start in the Blender level; M cycles flat -> planets -> orbit
+    s->map_id = MAP_GARDEN;  // start in World 1; M cycles flat -> planets -> orbit -> garden
 }
 
 // Loads a baked level (.pak from bake.exe) into the map, the collision world and a GPU mesh.
@@ -250,12 +250,21 @@ static bool load_level(GameState* s, const char* path) {
     return true;
 }
 
+// Maps that come from Blender (baked .pak files); null for the built-in test maps.
+static const char* level_path(u32 map_id) {
+    return map_id == MAP_ORBIT ? "levels/orbit.pak" : map_id == MAP_GARDEN ? "levels/garden.pak" : nullptr;
+}
+
 static void build_world(GameState* s) {
-    if (s->map_id == MAP_ORBIT && !load_level(s, "levels/orbit.pak")) {
+    if (s->map_id == MAP_GARDEN && !load_level(s, level_path(MAP_GARDEN))) {
+        LOGW("falling back to the orbit level");
+        s->map_id = MAP_ORBIT;
+    }
+    if (s->map_id == MAP_ORBIT && !load_level(s, level_path(MAP_ORBIT))) {
         LOGW("falling back to the planetoid map");
         s->map_id = MAP_PLANETS;
     }
-    if (s->map_id != MAP_ORBIT) map_build(s->map_id, &s->map, &s->world);
+    if (!level_path(s->map_id)) map_build(s->map_id, &s->map, &s->world);
     coll_build_bvh(&s->world);
     gameplay_reset(&s->gameplay, s->map.entity_defs, s->map.entity_count, s->map.spawn_pos, s->map.spawn_yaw);
     s->sim.play = &s->gameplay;
@@ -842,11 +851,11 @@ static void add_test_sounds(GameState* s, f32 alpha, RenderFrame* out) {
 // Live level editing: when the level's .pak changes on disk (re-exported from Blender and
 // re-baked), reload it in place. The player keeps position and velocity.
 static void poll_level_reload(GameState* s, f32 frame_dt) {
-    if (s->map_id != MAP_ORBIT || !g_engine->asset_time || s->mode == MODE_REPLAY) return;
+    if (!level_path(s->map_id) || !g_engine->asset_time || s->mode == MODE_REPLAY) return;
     s->level_poll += frame_dt;
     if (s->level_poll < 0.25f) return;
     s->level_poll = 0.0f;
-    u64 t = g_engine->asset_time("levels/orbit.pak");
+    u64 t = g_engine->asset_time(level_path(s->map_id));
     if (!t || t == s->level_time) return;
     PlayerState keep = s->player;
     build_world(s);
