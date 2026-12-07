@@ -38,8 +38,10 @@ Every build also runs the headless test suite (`apoapsis.exe --test`), and every
 | F11 or Alt+Enter | borderless fullscreen |
 | F2 | cycle present mode: IMMEDIATE (default, uncapped, lowest latency, may tear) / FIFO (vsync) / MAILBOX |
 | F3 | frames in flight: 1 (default, lowest latency) or 2 (more throughput, one frame more latency) |
-| F5, F6 | pause the simulation, step one tick |
+| F5, F6 | pause the simulation, step one tick (1 ms) |
 | F8 | load test: adds 60 ms per frame to show the tick loop never spirals |
+
+The simulation runs fixed 1 ms ticks (1000 Hz). `tuning/engine.cfg` sets the rate and how much simulated time one slow frame may catch up (50 ms); both apply live.
 
 ## Latency
 

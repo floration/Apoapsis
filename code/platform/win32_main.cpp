@@ -2,7 +2,7 @@
 //
 // Frame loop (handoff "Frame loop"):
 //   1. Pump Win32 messages (Raw Input, keys) into the input accumulator.
-//   2. Run 0..8 fixed 128 Hz ticks; each tick samples input once and calls game.dll.
+//   2. Run fixed ticks (1000 Hz by default, tuning/engine.cfg); each tick samples input once and calls game.dll.
 //   3. Render the scene interpolated between the last two tick states.
 //   4. (Audio arrives in a later milestone.)
 //   5. Present, then check for a new game.dll, changed tuning files and changed shaders.
@@ -33,8 +33,18 @@
 #define APO_BUILD_CONFIG "?"
 #endif
 
-static const f64 TICK_HZ = 128.0;
-static const u32 MAX_TICKS_PER_FRAME = 8;
+// Engine settings from tuning/engine.cfg (hot reloaded). The values here are only fallbacks.
+struct EngineTuning {
+    f32 tick_hz;         // fixed simulation rate
+    f32 max_catchup_ms;  // most simulated time one frame may run; the rest is dropped (no spiral of death)
+    bool changed;
+};
+static EngineTuning g_engine_tuning = {1000.0f, 50.0f, false};
+
+static u32 max_ticks_for(const EngineTuning& t) {
+    f64 n = (f64)t.max_catchup_ms * 0.001 * (f64)t.tick_hz;
+    return n < 1.0 ? 1u : (u32)n;
+}
 static const u32 MAX_LINE_VERTICES = 256 * 1024;
 static const u32 MAX_TEXT_VERTICES = 96 * 1024;
 static const f64 HOT_RELOAD_POLL_SECONDS = 0.25;
@@ -312,6 +322,19 @@ static void forward_tuning(void* user, const char* file, const char* text, u64 l
     TuningForward* f = (TuningForward*)user;
     str_format(f->last_file, sizeof(f->last_file), "%s", file);
     f->last_time = now_seconds();
+    if (strcmp(file, "engine.cfg") == 0) {
+        EngineTuning t = g_engine_tuning;
+        CfgBinding b[] = {{"tick_hz", &t.tick_hz}, {"max_catchup_ms", &t.max_catchup_ms}};
+        CfgApplyResult r = cfg_apply(text, length, b, ARRAY_COUNT(b));
+        if (r.first_problem[0]) LOGW("tuning engine.cfg: %s", r.first_problem);
+        t.tick_hz = clampf(t.tick_hz, 10.0f, 8000.0f);
+        t.max_catchup_ms = clampf(t.max_catchup_ms, 1.0f, 250.0f);
+        t.changed = t.tick_hz != g_engine_tuning.tick_hz || t.max_catchup_ms != g_engine_tuning.max_catchup_ms;
+        g_engine_tuning = t;
+        LOGI("tuning engine.cfg: tick %.0f Hz, catch-up limit %.0f ms (%u ticks per frame)", t.tick_hz, t.max_catchup_ms,
+             max_ticks_for(t));
+        return;  // engine-only file
+    }
     if (f->game->dll) f->game->exports.on_tuning(f->memory, file, text, length);
 }
 
@@ -336,7 +359,7 @@ static void draw_engine_hud(f32* y_out, const Renderer* r, const FixedClock* clo
          yellow = V4(1.0f, 0.85f, 0.3f, 1), grey = V4(0.7f, 0.72f, 0.78f, 1);
 
     str_format(line, sizeof(line), "Apoapsis M0  %s  |  %5.0f fps  %6.2f ms  |  ticks %u @ %.0f Hz  alpha %.2f  dropped %llu%s%s",
-               APO_BUILD_CONFIG, fps, frame_ms, ticks_this_frame, TICK_HZ, fixed_clock_alpha(clock),
+               APO_BUILD_CONFIG, fps, frame_ms, ticks_this_frame, 1.0 / clock->tick_seconds, fixed_clock_alpha(clock),
                (unsigned long long)clock->dropped_ticks, paused ? "  PAUSED" : "", load_test ? "  LOAD TEST" : "");
     dd_text(&g_dd, x, y, white, line);
     y += lh;
@@ -487,7 +510,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     XInputPads pads;
     xinput_init(&pads);
     FixedClock clock;
-    fixed_clock_init(&clock, TICK_HZ, MAX_TICKS_PER_FRAME);
+    fixed_clock_init(&clock, g_engine_tuning.tick_hz, max_ticks_for(g_engine_tuning));
+    g_engine_tuning.changed = false;
+    LOGI("simulation: %.0f Hz fixed tick, up to %u ticks per frame", (f64)g_engine_tuning.tick_hz, max_ticks_for(g_engine_tuning));
     RenderFrame* render_frame = arena_push_struct<RenderFrame>(&permanent);
 
     bool paused = false, step_once = false, load_test = false;
@@ -558,8 +583,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
         // Mouse motion so far goes to the next tick.
         take_raw_mouse(&raw_mouse, &input, &pending_motion_since);
 
-        // Fixed 128 Hz simulation.
-        u32 ticks = 0;
+        // Fixed-rate simulation. A changed engine.cfg restarts the clock at the new rate.
+        if (g_engine_tuning.changed) {
+            g_engine_tuning.changed = false;
+            u64 total = clock.total_ticks, dropped = clock.dropped_ticks;
+            fixed_clock_init(&clock, g_engine_tuning.tick_hz, max_ticks_for(g_engine_tuning));
+            clock.total_ticks = total;
+            clock.dropped_ticks = dropped;
+        }        u32 ticks = 0;
         if (!paused) {
             ticks = fixed_clock_advance(&clock, dt);
         } else if (step_once) {
@@ -571,7 +602,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
             PadState pad;
             xinput_poll(&pads, now, &pad);
             TickInput tick_input;
-            input_take_tick(&input, &pad, ++tick_index, (f32)(1.0 / TICK_HZ), window.mouse_captured, &tick_input);
+            input_take_tick(&input, &pad, ++tick_index, (f32)clock.tick_seconds, window.mouse_captured, &tick_input);
             if (game.dll) game.exports.tick(&game_memory, &tick_input);
         }
 

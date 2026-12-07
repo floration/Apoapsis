@@ -260,7 +260,8 @@ static void tick(GameMemory* memory, const TickInput* in) {
     s->cam_pos += s->cam_vel * dt;
 
     // A gameplay snapshot every 5 seconds of simulation, for the session log.
-    if (s->ticks % 640 == 0) {
+    u64 ticks_per_5s = (u64)(5.0f / dt + 0.5f);
+    if (ticks_per_5s && s->ticks % ticks_per_5s == 0) {
         LOGI("game: tick %llu  cam pos %.2f %.2f %.2f  speed %.2f m/s  yaw %.1f pitch %.1f deg  pad %s",
              (unsigned long long)s->ticks, s->cam_pos.x, s->cam_pos.y, s->cam_pos.z, length(s->cam_vel),
              rad_to_deg(s->yaw), rad_to_deg(s->pitch), in->pad.connected ? "connected" : "none");

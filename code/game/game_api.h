@@ -48,7 +48,7 @@ struct PadState {
 // codes). Mouse buttons use VK_LBUTTON / VK_RBUTTON / VK_MBUTTON.
 struct TickInput {
     u64 tick_index;
-    f32 dt;  // fixed: 1 / 128 s
+    f32 dt;  // fixed tick length (1 ms by default; tick_hz in tuning/engine.cfg)
     u8 key_down[256];
     u8 key_pressed[256];   // went down at least once since the previous tick
     u8 key_released[256];  // went up at least once since the previous tick

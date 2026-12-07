@@ -60,6 +60,30 @@ static void test_fixed_clock_alpha(TestContext* t) {
     TEST_NEAR(t, fixed_clock_alpha(&c), 0.25f, 1e-4f);
 }
 
+static void test_fixed_clock_1khz(TestContext* t) {
+    FixedClock c;
+    fixed_clock_init(&c, 1000.0, 50);  // 1 ms ticks, 50 ms catch-up limit (the engine.cfg defaults)
+    u32 total = 0;
+    for (int i = 0; i < 60; ++i) {
+        u32 n = fixed_clock_advance(&c, 1.0 / 60.0);
+        TEST_CHECK(t, n == 16 || n == 17);
+        total += n;
+    }
+    TEST_CHECK(t, total >= 999 && total <= 1000);
+    TEST_CHECK(t, c.dropped_ticks == 0);
+    // At 3000 fps most frames run no tick and some run one.
+    u32 zero = 0, one = 0;
+    for (int i = 0; i < 3000; ++i) {
+        u32 n = fixed_clock_advance(&c, 1.0 / 3000.0);
+        if (n == 0) zero++;
+        if (n == 1) one++;
+    }
+    TEST_CHECK(t, zero + one == 3000 && one >= 999 && one <= 1001);
+    // A one-second hitch runs 50 ticks and drops the other 950.
+    TEST_CHECK(t, fixed_clock_advance(&c, 1.0) == 50);
+    TEST_CHECK(t, c.dropped_ticks >= 949 && c.dropped_ticks <= 951);
+}
+
 static void test_input_edges(TestContext* t) {
     InputAccum in = {};
     TickInput tick;
@@ -125,6 +149,7 @@ static const TestCase g_platform_tests[] = {
     {"tick.fixed_clock_steady", test_fixed_clock_steady},
     {"tick.fixed_clock_no_spiral", test_fixed_clock_no_spiral},
     {"tick.fixed_clock_alpha", test_fixed_clock_alpha},
+    {"tick.fixed_clock_1khz", test_fixed_clock_1khz},
     {"input.key_edges", test_input_edges},
     {"input.mouse_once_per_tick", test_input_mouse_once_per_tick},
     {"input.pad_edges", test_input_pad_edges},
