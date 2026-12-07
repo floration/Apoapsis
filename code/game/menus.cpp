@@ -303,12 +303,16 @@ static void settings_load(GameState* s, const FrameInput* in) {
         s->settings.master_volume = in->master_volume;
         s->settings.tearless = in->tearless;
         s->settings.fullscreen = in->fullscreen;
+        s->settings.msaa = in->msaa ? in->msaa : 4;
+        s->settings.shadows = in->shadows;
         s->settings.auto_hop = s->move.auto_hop > 0.5f ? 1 : 0;
         settings_from_camera(s);
         settings_save(s);
     }
     s->request_tearless = (i8)(s->settings.tearless ? 1 : 0);
     if ((s->settings.fullscreen != 0) != (in->fullscreen != 0)) s->request_fullscreen = 1;
+    s->request_msaa = (u8)s->settings.msaa;
+    s->request_shadows = (i8)(s->settings.shadows ? 1 : 0);
     settings_apply(s);
     if (s->menu == MENU_TITLE && s->settings.skip_title) start_slot(s, s->settings.last_slot % SAVE_SLOTS);
 }
@@ -319,6 +323,14 @@ static void menus_frame_begin(GameState* s, const FrameInput* in, RenderFrame* o
     // F2 / F11 change these behind the menu's back: keep the settings in step.
     if (s->request_tearless < 0 && s->settings.tearless != in->tearless) {
         s->settings.tearless = in->tearless;
+        s->settings_dirty = true;
+    }
+    if (!s->request_msaa && in->msaa && s->settings.msaa != in->msaa) {  // graphics.cfg edited
+        s->settings.msaa = in->msaa;
+        s->settings_dirty = true;
+    }
+    if (s->request_shadows < 0 && s->settings.shadows != in->shadows) {
+        s->settings.shadows = in->shadows;
         s->settings_dirty = true;
     }
     if (!s->request_fullscreen && s->settings.fullscreen != in->fullscreen) {
@@ -461,7 +473,7 @@ static void menu_levels(GameState* s, Ui* u, const UiInput& ui) {
 
 static void menu_settings(GameState* s, Ui* u, const UiInput& ui) {
     Settings* t = &s->settings;
-    ui_begin(u, g_engine, ui, &s->focus[MENU_SETTINGS], "SETTINGS", 20, 52);
+    ui_begin(u, g_engine, ui, &s->focus[MENU_SETTINGS], "SETTINGS", 22, 52);
     bool changed = false;
     changed |= ui_slider(u, "Field of view", &t->fov_deg, 60.0f, 140.0f, 5.0f, "%.0f");
     changed |= ui_slider(u, "Mouse sensitivity", &t->sensitivity, 0.1f, 10.0f, 0.1f, "%.1f");
@@ -478,6 +490,17 @@ static void menu_settings(GameState* s, Ui* u, const UiInput& ui) {
     if (ui_toggle(u, "Fullscreen", &fs)) {
         t->fullscreen = fs;
         s->request_fullscreen = 1;
+        changed = true;
+    }
+    static const char* const aa[] = {"Off", "2x", "4x"};
+    u32 aa_i = t->msaa >= 4 ? 2u : t->msaa == 2 ? 1u : 0u;
+    if (ui_choice(u, "Anti-aliasing (MSAA)", &aa_i, aa, 3)) {
+        t->msaa = aa_i == 2 ? 4u : aa_i == 1 ? 2u : 1u;
+        s->request_msaa = (u8)t->msaa;
+        changed = true;
+    }
+    if (ui_toggle(u, "Shadows", &t->shadows)) {
+        s->request_shadows = (i8)t->shadows;
         changed = true;
     }
     changed |= ui_slider(u, "Gravity turn speed (comfort)", &t->gravity_turn, 0.25f, 2.0f, 0.25f, "x%.2f");
@@ -677,6 +700,10 @@ static void menus_frame_end(GameState* s, const FrameInput* in, RenderFrame* out
     out->quit = s->request_quit;
     out->toggle_fullscreen = s->request_fullscreen;
     out->set_tearless = s->request_tearless;
+    out->set_msaa = s->request_msaa;
+    out->set_shadows = s->request_shadows;
+    s->request_msaa = 0;
+    s->request_shadows = -1;
     s->request_capture = s->request_quit = s->request_fullscreen = 0;
     s->request_tearless = -1;
 }

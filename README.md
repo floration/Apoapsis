@@ -89,6 +89,15 @@ Everything under `live\` is local and ignored by git.
 
 Save data lives in `%LOCALAPPDATA%\Apoapsis\`: `settings.bin` (all settings and key bindings) and `slot0.bin`..`slot2.bin` (Cores found per level, unlocked powerups, speed-challenge best times, where you were). Each file is a fixed-size struct with a magic, version, size and checksum (`code/game/save.h`); a damaged or older file is ignored, not half-read. The game starts on the title screen (three slots); the settings can skip it. Editing `tuning/camera.cfg` while the game runs copies its FOV and sensitivity into the settings.
 
+## Debug tools, quality settings and performance
+
+- `` ` `` (left of 1) opens the console: type a tuning name and a value to change it live (`jump_velocity 9.5`), a name alone to see it, `list <text>`, `map <n>`, `god`, `respawn`, `noclip`, `help`.
+- F4: collision contacts, velocity, gravity fields and a speed graph of the last 5 s. The engine HUD shows GPU time per pass (shadow, scene, post) against the 144 fps budget and how many meshes were drawn or culled.
+- In a replay (F9): Space pauses, Left/Right seek 2 s, Up/Down change speed, comma/period step a tick.
+- `tuning/graphics.cfg`: MSAA, shadows and bloom, applied live (turn them down for integrated GPUs).
+- `apoapsis.exe --perf` benchmarks the default level for 20 s with the camera sweeping, then writes frame-time percentiles, GPU pass times and a PASS/FAIL against the 144 and 60 fps budgets to `logs\perf.log`.
+- `build.bat` checks the library rule: any `#include` that is not a project file, a C++ standard header, a Windows SDK header or `vulkan/vulkan.h` is reported (`code/tools/check_includes.ps1`).
+
 ## Logs
 
 Every launch writes `logs\session_<date>_<time>.log` and a copy at `logs\latest.log` (the newest 30 sessions are kept). A session log has the build and commit, OS, CPU, RAM, displays and GPU; the test results; every Vulkan validation message; every key and mouse-button press, focus, resize, fullscreen and hotkey change; hot reloads; a performance summary every 5 seconds (fps, frame-time min/avg/max, hitches, ticks, dropped ticks, present mode, GPU memory); a gameplay snapshot every 5 seconds; and the shutdown summary. If the game crashes, the log ends with a symbolised call stack and a `.dmp` minidump is written next to it (`apoapsis.exe --crash-test` checks this). `apoapsis.exe --test` writes `logs\headless_tests.log`.

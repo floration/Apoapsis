@@ -10,7 +10,7 @@
 #include "core/core_math.h"
 #include "core/core_types.h"
 
-#define GAME_API_VERSION 14u
+#define GAME_API_VERSION 15u
 
 // ---------------------------------------------------------------------------------------------
 // Input, sampled once per fixed tick.
@@ -160,7 +160,8 @@ struct RenderFrame {
     u8 toggle_fullscreen;   // 1: toggle borderless fullscreen
     u8 hide_engine_hud;     // 1: hide the engine's debug lines (fps, GPU, tests) next frame
     i8 set_tearless;        // -1: no change; 0 / 1: present mode
-    u8 pad_[2];
+    u8 set_msaa;            // 0: no change; 1, 2 or 4 samples
+    i8 set_shadows;         // -1: no change; 0 / 1
     f32 set_master_volume;  // < 0: no change
 };
 
@@ -182,6 +183,9 @@ struct FrameInput {
     u8 tearless;       // present mode: 0 TEARING, 1 TEARLESS
     u8 fullscreen;
     f32 master_volume;  // audio.cfg / settings, 0..2
+    u8 msaa;            // graphics.cfg: 1, 2 or 4 samples
+    u8 shadows;         // graphics.cfg: sun shadows on
+    u8 pad_frame_[2];
 };
 
 // ---------------------------------------------------------------------------------------------

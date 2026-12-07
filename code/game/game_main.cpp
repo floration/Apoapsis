@@ -36,7 +36,7 @@
 #endif
 
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 15u
+#define GAME_STATE_LAYOUT 16u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {
@@ -197,6 +197,8 @@ struct GameState {
     bool settings_loaded, settings_dirty;
     u8 request_capture, request_quit, request_fullscreen;
     i8 request_tearless;
+    u8 request_msaa;        // 0: no change
+    i8 request_shadows;     // -1: no change
     SaveSlot slot;          // the slot being played
     i32 slot_index;         // -1: none chosen yet
     SaveSlot slot_info[SAVE_SLOTS];  // what the title screen shows
@@ -328,6 +330,7 @@ static void init_state(GameState* s) {
     s->slot_index = -1;
     s->binding_action = -1;
     s->request_tearless = -1;
+    s->request_shadows = -1;
     settings_default(&s->settings);
     s->cfg_body_slew = s->move.body_up_slew_rad_per_s;
     s->cfg_bloom = s->scene.bloom_strength;
