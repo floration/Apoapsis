@@ -44,12 +44,16 @@ struct AudioVoiceSlot {
     u32 blocks;  // blocks rendered so far (the first one fades in)
     bool seen;   // present in the latest scene
     vec3 last_pos;
+    f32 last_gain;
+    bool oneshot;   // plays once from the start and keeps playing after its emitter is gone
+    bool finished;
     nhSource hrtf;
 };
 
 // The mixing core, usable without a device (the tests run it offline).
 struct AudioMixer {
     f32* sounds[SOUND_COUNT];  // AUDIO_SOUND_FRAMES mono samples each
+    u32 lengths[SOUND_COUNT];  // audible frames (one-shots end early; loops use the whole table)
     AudioVoiceSlot slots[RENDER_MAX_EMITTERS];
     f32 mono[AUDIO_BLOCK_FRAMES + 4];
     AudioTuning tuning;
