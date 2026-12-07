@@ -10,7 +10,7 @@
 #include "core/core_math.h"
 #include "core/core_types.h"
 
-#define GAME_API_VERSION 7u
+#define GAME_API_VERSION 8u
 
 // ---------------------------------------------------------------------------------------------
 // Input, sampled once per fixed tick.
