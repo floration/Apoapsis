@@ -134,7 +134,7 @@ static const char* build_tag() { return APO_GIT_HASH " " APO_BUILD_CONFIG; }
 // in tuning/*.cfg and a warning is logged for any key a file does not set.
 static void set_fallback_tuning(GameState* s) {
     s->scene = {35, 50, 1.0f, 0.35f, 1.0f};
-    s->cam = {100, 0.05f, 2.0f, 0.022f, 8, 3, 12, 180, 89};
+    s->cam = {120, 0.05f, 2.0f, 0.022f, 8, 3, 12, 180, 89};
     MoveTuning& m = s->move;
     m = {};
     m.tick_rate_hz = 1000;

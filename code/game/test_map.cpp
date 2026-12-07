@@ -294,10 +294,11 @@ static void planet_map_extras(TestMap* m, CollWorld* w) {
 
     // Gravity rail: a pipe from the cube planet's far face out to the ring world. Its spline
     // field pulls you toward the pipe, so you can run along it (and around it).
-    const vec3 rail[] = {V3(-30, -4, -70), V3(-34, -2, -77), V3(-40, 0, -84), V3(-46, 2, -89), V3(-50, 3, -92)};
-    GravityField* f = gravity_add_spline(g, rail, ARRAY_COUNT(rail), 4, 25, 0);
+    // The rail beats the planets near it (priority 1), so within its reach the pipe is down.
+    const vec3 rail[] = {V3(-30, -4, -69), V3(-34, -2, -77), V3(-40, 0, -84), V3(-46, 2, -89), V3(-50, 3, -92)};
+    GravityField* f = gravity_add_spline(g, rail, ARRAY_COUNT(rail), 5, 25, 1);
     if (f) {
-        f->blend = 2;
+        f->blend = 1;
         const u32 N = 32;
         vec3 prev = gravity_spline_point(g, f, 0.0f);
         for (u32 i = 1; i <= N; ++i) {
@@ -305,7 +306,7 @@ static void planet_map_extras(TestMap* m, CollWorld* w) {
             vec3 d = cur - prev;
             f32 len = length(d);
             if (len > 1e-4f) {
-                add_box(m, (prev + cur) * 0.5f, V3(0.35f, 0.35f, len * 0.5f + 0.02f),
+                add_box(m, (prev + cur) * 0.5f, V3(1.0f, 1.0f, len * 0.5f + 0.02f),
                         quat_from_to(V3(0, 0, 1), d / len), V3(0.85f, 0.85f, 0.95f), 0.3f);
                 coll_add_box(w, m->boxes[m->count - 1].center, m->boxes[m->count - 1].half, m->boxes[m->count - 1].rot);
             }
