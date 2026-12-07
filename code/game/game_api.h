@@ -1,0 +1,144 @@
+#pragma once
+// The contract between the engine exe and game.dll.
+//
+// The exe owns the window, Vulkan device and all memory. game.dll owns gameplay state, which
+// lives in a memory block the exe passes in, so reloading the DLL keeps the state. The game
+// reaches the engine only through the EngineApi function table below. Bump GAME_API_VERSION
+// whenever any struct in this file changes layout.
+
+#include "core/core_log.h"
+#include "core/core_math.h"
+#include "core/core_types.h"
+
+#define GAME_API_VERSION 1u
+
+// ---------------------------------------------------------------------------------------------
+// Input, sampled once per fixed tick.
+
+enum PadButton : u16 {
+    PAD_DPAD_UP = 0x0001,
+    PAD_DPAD_DOWN = 0x0002,
+    PAD_DPAD_LEFT = 0x0004,
+    PAD_DPAD_RIGHT = 0x0008,
+    PAD_START = 0x0010,
+    PAD_BACK = 0x0020,
+    PAD_LEFT_THUMB = 0x0040,
+    PAD_RIGHT_THUMB = 0x0080,
+    PAD_LEFT_SHOULDER = 0x0100,
+    PAD_RIGHT_SHOULDER = 0x0200,
+    PAD_A = 0x1000,
+    PAD_B = 0x2000,
+    PAD_X = 0x4000,
+    PAD_Y = 0x8000,
+};
+
+struct PadState {
+    u8 connected;
+    u8 index;
+    u16 buttons;   // PadButton bits held this tick
+    u16 pressed;   // went down since last tick
+    u16 released;  // went up since last tick
+    vec2 left_stick;  // deadzoned, -1..1, +y = up
+    vec2 right_stick;
+    f32 left_trigger;  // 0..1
+    f32 right_trigger;
+};
+
+// Keys are indexed by Win32 virtual-key code (VK_*; 'A'..'Z' and '0'..'9' are their ASCII
+// codes). Mouse buttons use VK_LBUTTON / VK_RBUTTON / VK_MBUTTON.
+struct TickInput {
+    u64 tick_index;
+    f32 dt;  // fixed: 1 / 128 s
+    u8 key_down[256];
+    u8 key_pressed[256];   // went down at least once since the previous tick
+    u8 key_released[256];  // went up at least once since the previous tick
+    f32 mouse_dx;          // raw, unaccelerated counts since the previous tick (+x right)
+    f32 mouse_dy;          // +y down (screen convention)
+    f32 mouse_wheel;       // notches
+    u8 mouse_captured;     // the game window owns the mouse (cursor hidden and clipped)
+    PadState pad;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Per-frame render description produced by the game.
+
+enum MeshId : u32 {
+    MESH_CUBE = 0,
+    MESH_COUNT,
+};
+
+struct DrawMesh {
+    u32 mesh;
+    mat4 model;
+    vec4 color;  // linear RGB, a unused for now
+};
+
+#define RENDER_MAX_MESHES 256
+
+struct RenderFrame {
+    vec3 camera_pos;
+    quat camera_rot;   // camera looks down its local -Z
+    f32 fov_x_deg;     // horizontal FOV
+    f32 near_z;
+    vec3 sun_dir;      // unit vector pointing toward the sun
+    vec3 sun_color;
+    vec3 ambient_color;
+    vec3 clear_color;
+    u32 mesh_count;
+    DrawMesh meshes[RENDER_MAX_MESHES];
+};
+
+struct FrameInput {
+    f32 alpha;           // interpolation factor between the previous and the latest tick, 0..1
+    f32 frame_dt;        // real seconds since the previous frame
+    f32 screen_width;    // pixels
+    f32 screen_height;
+    f32 text_line_height;  // pixels, already DPI scaled
+    f32 hud_top;         // first free y (pixels) below the engine's HUD lines
+    u32 reload_count;    // how many times game.dll has been hot reloaded
+    u8 paused;
+    u8 mouse_captured;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Engine services available to the game.
+
+struct EngineApi {
+    void (*log)(LogLevel level, const char* message);
+    void (*assert_failed)(const char* expr, const char* file, int line);
+
+    // Debug draw. World-space lines, depth tested. Colors are linear RGBA.
+    void (*draw_line)(vec3 a, vec3 b, vec4 color);
+    void (*draw_arrow)(vec3 from, vec3 to, vec4 color);
+    void (*draw_sphere)(vec3 center, f32 radius, vec4 color);
+    void (*draw_capsule)(vec3 a, vec3 b, f32 radius, vec4 color);
+    void (*draw_box)(vec3 center, vec3 half_extents, quat rotation, vec4 color);
+    void (*draw_grid)(vec3 center, f32 half_size, f32 step, vec4 color);
+    // Screen-space text at pixel position (x, y) from the top-left. Supports '\n'.
+    void (*draw_text)(f32 x, f32 y, vec4 color, const char* text);
+};
+
+// ---------------------------------------------------------------------------------------------
+// Memory the exe hands to the game. Zeroed on first allocation.
+
+struct GameMemory {
+    void* storage;
+    u64 storage_size;
+};
+
+// Everything game.dll exports, filled in by game_get_exports().
+struct GameExports {
+    u32 api_version;
+    // Called after every (re)load before anything else. Must not reset state that already
+    // exists in memory unless its layout version changed.
+    void (*on_load)(GameMemory* memory, const EngineApi* engine);
+    // Called when a tuning file is loaded or changes on disk. `file_name` is e.g. "camera.cfg".
+    void (*on_tuning)(GameMemory* memory, const char* file_name, const char* text, u64 length);
+    // One fixed simulation step.
+    void (*tick)(GameMemory* memory, const TickInput* input);
+    // Build this frame's render description; may also issue debug draw and HUD text.
+    void (*frame)(GameMemory* memory, const FrameInput* input, RenderFrame* out);
+};
+
+typedef void GameGetExportsFn(GameExports* out);
+#define GAME_GET_EXPORTS_NAME "game_get_exports"

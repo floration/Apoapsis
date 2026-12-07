@@ -1,0 +1,374 @@
+#include <cstring>
+
+#include "core/core_log.h"
+#include "platform/win32_files.h"
+#include "platform/win32_platform.h"
+
+static Win32Window* g_window;  // the WndProc needs to reach the one window
+
+// ---------------------------------------------------------------------------------------------
+// Window (T-001)
+
+void win32_set_mouse_capture(Win32Window* w, bool capture) {
+    if (capture == w->mouse_captured) return;
+    w->mouse_captured = capture;
+    if (capture) {
+        RECT rc;
+        GetClientRect(w->hwnd, &rc);
+        MapWindowPoints(w->hwnd, nullptr, (POINT*)&rc, 2);
+        ClipCursor(&rc);
+        while (ShowCursor(FALSE) >= 0) {
+        }
+    } else {
+        ClipCursor(nullptr);
+        while (ShowCursor(TRUE) < 0) {
+        }
+    }
+}
+
+void win32_toggle_fullscreen(Win32Window* w) {
+    DWORD style = (DWORD)GetWindowLongW(w->hwnd, GWL_STYLE);
+    if (!w->fullscreen) {
+        // Borderless fullscreen on whichever monitor the window is on.
+        MONITORINFO mi = {sizeof(mi)};
+        w->windowed_placement.length = sizeof(WINDOWPLACEMENT);
+        if (GetWindowPlacement(w->hwnd, &w->windowed_placement) &&
+            GetMonitorInfoW(MonitorFromWindow(w->hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
+            SetWindowLongW(w->hwnd, GWL_STYLE, (LONG)(style & ~WS_OVERLAPPEDWINDOW));
+            SetWindowPos(w->hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
+                         mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            w->fullscreen = true;
+        }
+    } else {
+        SetWindowLongW(w->hwnd, GWL_STYLE, (LONG)(style | WS_OVERLAPPEDWINDOW));
+        SetWindowPlacement(w->hwnd, &w->windowed_placement);
+        SetWindowPos(w->hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        w->fullscreen = false;
+    }
+    if (w->mouse_captured) {
+        // Re-clip to the new client rectangle.
+        w->mouse_captured = false;
+        win32_set_mouse_capture(w, true);
+    }
+}
+
+static void handle_raw_input(Win32Window* w, HRAWINPUT handle) {
+    alignas(8) u8 buffer[sizeof(RAWINPUT) + 64];
+    UINT size = sizeof(buffer);
+    if (GetRawInputData(handle, RID_INPUT, buffer, &size, sizeof(RAWINPUTHEADER)) == (UINT)-1) return;
+    RAWINPUT* raw = (RAWINPUT*)buffer;
+    if (raw->header.dwType != RIM_TYPEMOUSE) return;
+    const RAWMOUSE& m = raw->data.mouse;
+    // Relative motion only: unaccelerated counts straight from the device. Absolute devices
+    // (remote desktop, tablets) are ignored for look.
+    if (!(m.usFlags & MOUSE_MOVE_ABSOLUTE) && w->mouse_captured) input_mouse_delta(w->input, (f32)m.lLastX, (f32)m.lLastY);
+    if (m.usButtonFlags & RI_MOUSE_WHEEL) w->input->mouse_wheel += (f32)(SHORT)m.usButtonData / (f32)WHEEL_DELTA;
+}
+
+static void handle_key(Win32Window* w, WPARAM vk, LPARAM lparam, bool down) {
+    bool was_down = (lparam & (1 << 30)) != 0;
+    if (down && was_down) return;  // auto-repeat
+    u32 code = (u32)vk;
+    // Split generic modifier codes into left/right using the scan code / extended bit, but
+    // also keep the generic code so either works.
+    if (code == VK_SHIFT) {
+        UINT scan = (UINT)((lparam >> 16) & 0xFF);
+        input_key_event(w->input, MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX), down);
+    } else if (code == VK_CONTROL) {
+        input_key_event(w->input, (lparam & (1 << 24)) ? VK_RCONTROL : VK_LCONTROL, down);
+    } else if (code == VK_MENU) {
+        input_key_event(w->input, (lparam & (1 << 24)) ? VK_RMENU : VK_LMENU, down);
+    }
+    input_key_event(w->input, code, down);
+}
+
+static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    Win32Window* w = g_window;
+    if (!w || !w->hwnd) return DefWindowProcW(hwnd, msg, wparam, lparam);
+    switch (msg) {
+        case WM_CLOSE:
+            w->quit_requested = true;  // shut down cleanly from the main loop
+            return 0;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+        case WM_SIZE: {
+            w->width = LOWORD(lparam);
+            w->height = HIWORD(lparam);
+            w->resized = true;
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            w->dpi = HIWORD(wparam);
+            const RECT* suggested = (const RECT*)lparam;
+            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
+                         suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
+        case WM_ACTIVATEAPP:
+            w->focused = wparam != 0;
+            if (!w->focused) {
+                win32_set_mouse_capture(w, false);
+                input_release_all(w->input);
+            }
+            return 0;
+        case WM_KILLFOCUS:
+            win32_set_mouse_capture(w, false);
+            input_release_all(w->input);
+            return 0;
+        case WM_INPUT:
+            handle_raw_input(w, (HRAWINPUT)lparam);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        case WM_KEYDOWN:
+        case WM_KEYUP:
+            handle_key(w, wparam, lparam, msg == WM_KEYDOWN);
+            return 0;
+        case WM_SYSKEYDOWN:
+        case WM_SYSKEYUP:
+            if (msg == WM_SYSKEYDOWN && wparam == VK_RETURN && (lparam & (1 << 29))) {
+                if (!(lparam & (1 << 30))) win32_toggle_fullscreen(w);  // Alt+Enter
+                return 0;
+            }
+            handle_key(w, wparam, lparam, msg == WM_SYSKEYDOWN);
+            if (wparam == VK_F10 || wparam == VK_MENU) return 0;  // don't open the window menu
+            return DefWindowProcW(hwnd, msg, wparam, lparam);  // keeps Alt+F4 working
+        case WM_SYSCHAR:
+            return 0;  // no beep on Alt+key
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+            if (msg == WM_LBUTTONDOWN && !w->mouse_captured) {
+                win32_set_mouse_capture(w, true);
+                return 0;  // the capturing click is not a game click
+            }
+            input_key_event(w->input, VK_LBUTTON, msg == WM_LBUTTONDOWN);
+            return 0;
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONUP:
+            input_key_event(w->input, VK_RBUTTON, msg == WM_RBUTTONDOWN);
+            return 0;
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONUP:
+            input_key_event(w->input, VK_MBUTTON, msg == WM_MBUTTONDOWN);
+            return 0;
+        case WM_XBUTTONDOWN:
+        case WM_XBUTTONUP:
+            input_key_event(w->input, GET_XBUTTON_WPARAM(wparam) == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2,
+                            msg == WM_XBUTTONDOWN);
+            return TRUE;
+        case WM_ERASEBKGND:
+            return 1;  // Vulkan owns the client area
+        default:
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+}
+
+bool win32_window_create(Win32Window* w, HINSTANCE instance, const wchar_t* title, u32 logical_width,
+                         u32 logical_height, InputAccum* input) {
+    memset(w, 0, sizeof(*w));
+    w->instance = instance;
+    w->input = input;
+    g_window = w;
+
+    WNDCLASSEXW wc = {sizeof(wc)};
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = window_proc;
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.lpszClassName = L"ApoapsisWindow";
+    if (!RegisterClassExW(&wc)) return false;
+
+    // Size the window for the system DPI; WM_DPICHANGED fixes it up if it opens elsewhere.
+    UINT dpi = GetDpiForSystem();
+    DWORD style = WS_OVERLAPPEDWINDOW;
+    RECT rc = {0, 0, (LONG)MulDiv((int)logical_width, (int)dpi, 96), (LONG)MulDiv((int)logical_height, (int)dpi, 96)};
+    AdjustWindowRectExForDpi(&rc, style, FALSE, 0, dpi);
+
+    w->hwnd = CreateWindowExW(0, wc.lpszClassName, title, style, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
+                              rc.bottom - rc.top, nullptr, nullptr, instance, nullptr);
+    if (!w->hwnd) return false;
+    w->dpi = GetDpiForWindow(w->hwnd);
+
+    RAWINPUTDEVICE rid = {};
+    rid.usUsagePage = 0x01;  // generic desktop
+    rid.usUsage = 0x02;      // mouse
+    rid.hwndTarget = w->hwnd;
+    if (!RegisterRawInputDevices(&rid, 1, sizeof(rid))) LOGW("RegisterRawInputDevices failed; mouse look disabled");
+
+    ShowWindow(w->hwnd, SW_SHOW);
+    RECT client;
+    GetClientRect(w->hwnd, &client);
+    w->width = (u32)(client.right - client.left);
+    w->height = (u32)(client.bottom - client.top);
+    w->focused = GetForegroundWindow() == w->hwnd;
+    return true;
+}
+
+void win32_window_destroy(Win32Window* w) {
+    win32_set_mouse_capture(w, false);
+    if (w->hwnd) {
+        HWND hwnd = w->hwnd;
+        DestroyWindow(hwnd);
+        w->hwnd = nullptr;
+    }
+    // Drain WM_DESTROY / WM_QUIT.
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+    }
+    g_window = nullptr;
+}
+
+void win32_window_pump(Win32Window* w) {
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) {
+            w->quit_requested = true;
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// XInput (T-002)
+
+void xinput_init(XInputPads* pads) {
+    memset(pads, 0, sizeof(*pads));
+    pads->active = 4;
+    HMODULE lib = LoadLibraryW(L"xinput1_4.dll");
+    if (!lib) lib = LoadLibraryW(L"xinput9_1_0.dll");
+    if (lib) pads->get_state = (XInputGetStateFn*)(void*)GetProcAddress(lib, "XInputGetState");
+    if (!pads->get_state) LOGW("XInput not available; controller support disabled");
+}
+
+void xinput_poll(XInputPads* pads, f64 now, PadState* out) {
+    memset(out, 0, sizeof(*out));
+    if (!pads->get_state) return;
+    XINPUT_STATE state;
+    if (pads->active < 4) {
+        if (pads->get_state(pads->active, &state) != ERROR_SUCCESS) {
+            LOGI("Controller %u disconnected", pads->active);
+            pads->next_probe[pads->active] = now + 1.0;
+            pads->active = 4;
+        }
+    }
+    if (pads->active == 4) {
+        // Probing an empty slot is slow, so each slot is tried at most once a second.
+        for (u32 i = 0; i < 4; ++i) {
+            if (now < pads->next_probe[i]) continue;
+            if (pads->get_state(i, &state) == ERROR_SUCCESS) {
+                pads->active = i;
+                LOGI("Controller %u connected", i);
+                break;
+            }
+            pads->next_probe[i] = now + 1.0;
+        }
+    }
+    if (pads->active == 4) return;
+    const XINPUT_GAMEPAD& g = state.Gamepad;
+    out->connected = 1;
+    out->index = (u8)pads->active;
+    out->buttons = g.wButtons;
+    out->left_stick = stick_deadzone(g.sThumbLX / 32767.0f, g.sThumbLY / 32767.0f,
+                                     XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE / 32767.0f);
+    out->right_stick = stick_deadzone(g.sThumbRX / 32767.0f, g.sThumbRY / 32767.0f,
+                                      XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE / 32767.0f);
+    f32 tdz = XINPUT_GAMEPAD_TRIGGER_THRESHOLD / 255.0f;
+    out->left_trigger = g.bLeftTrigger / 255.0f > tdz ? (g.bLeftTrigger / 255.0f - tdz) / (1.0f - tdz) : 0.0f;
+    out->right_trigger = g.bRightTrigger / 255.0f > tdz ? (g.bRightTrigger / 255.0f - tdz) / (1.0f - tdz) : 0.0f;
+}
+
+// ---------------------------------------------------------------------------------------------
+// game.dll hot reload (T-009)
+
+bool game_module_init(GameModule* m, const wchar_t* exe_dir) {
+    memset(m, 0, sizeof(*m));
+    lstrcpynW(m->dir, exe_dir, MAX_PATH);
+    return game_module_check_reload(m);
+}
+
+bool game_module_check_reload(GameModule* m) {
+    wchar_t path[MAX_PATH], lock[MAX_PATH], live[MAX_PATH];
+    wsprintfW(path, L"%s\\game.dll", m->dir);
+    wsprintfW(lock, L"%s\\game.lock", m->dir);
+    u64 time;
+    if (!win32_file_time(path, &time) || time == m->loaded_time) return false;
+    if (win32_file_exists(lock)) return false;  // build.bat is still writing it
+
+    u32 next = m->copy_index ^ 1;
+    wsprintfW(live, L"%s\\game_live_%u.dll", m->dir, next);
+    if (!CopyFileW(path, live, FALSE)) return false;  // still locked by the linker; try later
+    HMODULE dll = LoadLibraryW(live);
+    if (!dll) {
+        LOGE("game.dll: LoadLibrary failed (%lu)", GetLastError());
+        m->loaded_time = time;  // don't retry this build every frame
+        return false;
+    }
+    GameGetExportsFn* get = (GameGetExportsFn*)(void*)GetProcAddress(dll, GAME_GET_EXPORTS_NAME);
+    GameExports exports = {};
+    if (get) get(&exports);
+    if (!get || exports.api_version != GAME_API_VERSION || !exports.on_load || !exports.tick || !exports.frame ||
+        !exports.on_tuning) {
+        LOGE("game.dll: missing exports or API version mismatch (dll %u, exe %u); keeping the old one",
+             exports.api_version, GAME_API_VERSION);
+        FreeLibrary(dll);
+        m->loaded_time = time;
+        return false;
+    }
+    bool first = m->dll == nullptr;
+    if (m->dll) FreeLibrary(m->dll);
+    m->dll = dll;
+    m->exports = exports;
+    m->loaded_time = time;
+    m->copy_index = next;
+    if (!first) m->reload_count += 1;
+    LOGI("game.dll %s", first ? "loaded" : "hot reloaded");
+    return true;
+}
+
+void game_module_unload(GameModule* m) {
+    if (m->dll) FreeLibrary(m->dll);
+    m->dll = nullptr;
+    memset(&m->exports, 0, sizeof(m->exports));
+}
+
+// ---------------------------------------------------------------------------------------------
+// tuning/*.cfg watcher (T-009)
+
+void tuning_watch_poll(TuningWatch* t, Arena* scratch, bool force, TuningChangedFn* on_change, void* user) {
+    wchar_t pattern[MAX_PATH];
+    wsprintfW(pattern, L"%s\\*.cfg", t->dir);
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (lstrlenW(fd.cFileName) >= 64) continue;
+        u64 time = ((u64)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+        u32 slot = t->count;
+        for (u32 i = 0; i < t->count; ++i)
+            if (lstrcmpiW(t->names[i], fd.cFileName) == 0) slot = i;
+        if (slot == t->count) {
+            if (t->count >= TUNING_MAX_FILES) continue;
+            lstrcpynW(t->names[slot], fd.cFileName, 64);
+            t->times[slot] = 0;
+            t->count += 1;
+        }
+        if (!force && t->times[slot] == time) continue;
+
+        wchar_t path[MAX_PATH];
+        wsprintfW(path, L"%s\\%s", t->dir, fd.cFileName);
+        ArenaMark mark = arena_mark(scratch);
+        FileData file;
+        if (win32_read_file(scratch, path, &file)) {
+            t->times[slot] = time;
+            char name[64];
+            WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, sizeof(name), nullptr, nullptr);
+            on_change(user, name, (const char*)file.data, file.size);
+        }
+        arena_reset_to(scratch, mark);
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+}

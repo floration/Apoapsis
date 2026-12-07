@@ -25,6 +25,28 @@ build\debug\apoapsis.exe
 
 Every build also runs the headless test suite (`apoapsis.exe --test`), and every normal launch runs the same suite on a background thread while you play, with the result shown in the top-left overlay and in `logs\apoapsis.log`.
 
+## Controls (M0 test scene)
+
+| Input | Action |
+| --- | --- |
+| Click in the window | capture the mouse (Esc releases it) |
+| Mouse / right stick | look |
+| WASD / left stick | fly |
+| Space, Ctrl / triggers | up, down |
+| Shift / left stick click | fly faster |
+| F11 or Alt+Enter | borderless fullscreen |
+| F2 | toggle vsync (FIFO / mailbox) |
+| F5, F6 | pause the simulation, step one tick |
+| F8 | load test: adds 60 ms per frame to show the tick loop never spirals |
+
+## Hot reload
+
+While the game runs:
+
+- Save any file in `tuning/` and it applies within a quarter second.
+- `build.bat debug game` rebuilds `game.dll` and the shaders; the game swaps the DLL in and keeps its state (the tick counter and camera carry on).
+- `build.bat debug shaders` rebuilds only the SPIR-V; pipelines are rebuilt live, and a shader that fails to compile leaves the old one running.
+
 ## Layout
 
 ```

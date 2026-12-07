@@ -1,0 +1,132 @@
+// Unit tests for the fixed-tick clock (T-003) and per-tick input sampling (T-002).
+
+#include <cstring>
+
+#include "core/core_test.h"
+#include "platform/fixed_clock.h"
+#include "platform/input_accum.h"
+
+static const u32 KEY_SPACE_TEST = 0x20;
+
+static void test_fixed_clock_steady(TestContext* t) {
+    FixedClock c;
+    fixed_clock_init(&c, 128.0, 8);
+    // One second of 60 Hz frames produces exactly 128 ticks.
+    u32 total = 0;
+    for (int i = 0; i < 60; ++i) {
+        u32 n = fixed_clock_advance(&c, 1.0 / 60.0);
+        TEST_CHECK(t, n == 2 || n == 3);
+        total += n;
+        f32 a = fixed_clock_alpha(&c);
+        TEST_CHECK(t, a >= 0.0f && a <= 1.0f);
+    }
+    TEST_CHECK(t, total == 128 || total == 127);  // last tick may sit just under the boundary
+    TEST_CHECK(t, c.dropped_ticks == 0);
+    // 144 Hz frames: 0 or 1 ticks each, never more.
+    for (int i = 0; i < 1440; ++i) {
+        u32 n = fixed_clock_advance(&c, 1.0 / 144.0);
+        TEST_CHECK(t, n <= 1);
+    }
+    TEST_NEAR(t, (f64)c.total_ticks, 128.0 * 11.0, 2.0);
+}
+
+static void test_fixed_clock_no_spiral(TestContext* t) {
+    FixedClock c;
+    fixed_clock_init(&c, 128.0, 8);
+    // A one-second hitch runs at most 8 ticks and drops the rest of the backlog.
+    u32 n = fixed_clock_advance(&c, 1.0);
+    TEST_CHECK(t, n == 8);
+    TEST_CHECK(t, c.dropped_ticks == 120);
+    TEST_CHECK(t, c.accumulator < c.tick_seconds);
+    // The next normal frame is back to normal: no carried debt.
+    n = fixed_clock_advance(&c, 1.0 / 128.0);
+    TEST_CHECK(t, n <= 2);
+    // Sustained overload (every frame 100 ms) stays bounded at 8 ticks per frame forever.
+    for (int i = 0; i < 100; ++i) TEST_CHECK(t, fixed_clock_advance(&c, 0.1) <= 8);
+    TEST_CHECK(t, c.accumulator < c.tick_seconds);
+    // Garbage input is ignored.
+    TEST_CHECK(t, fixed_clock_advance(&c, -5.0) <= 1);
+    f64 nan = std::sqrt(-1.0);
+    TEST_CHECK(t, fixed_clock_advance(&c, nan) <= 1);
+    TEST_CHECK(t, c.accumulator == c.accumulator);
+}
+
+static void test_fixed_clock_alpha(TestContext* t) {
+    FixedClock c;
+    fixed_clock_init(&c, 128.0, 8);
+    fixed_clock_advance(&c, 0.5 / 128.0);
+    TEST_NEAR(t, fixed_clock_alpha(&c), 0.5f, 1e-4f);
+    fixed_clock_advance(&c, 0.75 / 128.0);
+    TEST_NEAR(t, fixed_clock_alpha(&c), 0.25f, 1e-4f);
+}
+
+static void test_input_edges(TestContext* t) {
+    InputAccum in = {};
+    TickInput tick;
+    input_key_event(&in, 'W', true);
+    input_key_event(&in, 'W', true);  // repeat while held is not a second press
+    input_take_tick(&in, nullptr, 1, 1.0f / 128.0f, false, &tick);
+    TEST_CHECK(t, tick.key_down['W'] && tick.key_pressed['W'] && !tick.key_released['W']);
+    input_take_tick(&in, nullptr, 2, 1.0f / 128.0f, false, &tick);
+    TEST_CHECK(t, tick.key_down['W'] && !tick.key_pressed['W']);  // edges last one tick
+    // A tap that starts and ends between two ticks is still seen.
+    input_key_event(&in, KEY_SPACE_TEST, true);
+    input_key_event(&in, KEY_SPACE_TEST, false);
+    input_take_tick(&in, nullptr, 3, 1.0f / 128.0f, false, &tick);
+    TEST_CHECK(t, !tick.key_down[KEY_SPACE_TEST] && tick.key_pressed[KEY_SPACE_TEST] &&
+                      tick.key_released[KEY_SPACE_TEST]);
+    // Losing focus releases held keys.
+    input_release_all(&in);
+    input_take_tick(&in, nullptr, 4, 1.0f / 128.0f, false, &tick);
+    TEST_CHECK(t, !tick.key_down['W'] && tick.key_released['W']);
+    input_key_event(&in, 300, true);  // out of range is ignored
+    TEST_CHECK(t, tick.tick_index == 4);
+}
+
+static void test_input_mouse_once_per_tick(TestContext* t) {
+    InputAccum in = {};
+    TickInput tick;
+    input_mouse_delta(&in, 3, -2);
+    input_mouse_delta(&in, 4, 1);
+    input_take_tick(&in, nullptr, 1, 1.0f / 128.0f, true, &tick);
+    TEST_CHECK(t, tick.mouse_dx == 7.0f && tick.mouse_dy == -1.0f && tick.mouse_captured);
+    // The second tick in the same frame sees no motion: deltas are consumed exactly once.
+    input_take_tick(&in, nullptr, 2, 1.0f / 128.0f, true, &tick);
+    TEST_CHECK(t, tick.mouse_dx == 0.0f && tick.mouse_dy == 0.0f);
+}
+
+static void test_input_pad_edges(TestContext* t) {
+    InputAccum in = {};
+    TickInput tick;
+    PadState pad = {};
+    pad.connected = 1;
+    pad.buttons = PAD_A;
+    input_take_tick(&in, &pad, 1, 1.0f / 128.0f, false, &tick);
+    TEST_CHECK(t, (tick.pad.pressed & PAD_A) && (tick.pad.buttons & PAD_A));
+    input_take_tick(&in, &pad, 2, 1.0f / 128.0f, false, &tick);
+    TEST_CHECK(t, !(tick.pad.pressed & PAD_A));
+    pad.connected = 0;  // unplugging releases everything
+    input_take_tick(&in, &pad, 3, 1.0f / 128.0f, false, &tick);
+    TEST_CHECK(t, (tick.pad.released & PAD_A) && tick.pad.buttons == 0);
+}
+
+static void test_stick_deadzone(TestContext* t) {
+    vec2 z = stick_deadzone(0.1f, 0.1f, 0.24f);
+    TEST_CHECK(t, z.x == 0 && z.y == 0);
+    vec2 full = stick_deadzone(1.0f, 0.0f, 0.24f);
+    TEST_NEAR(t, full.x, 1.0f, 1e-5f);
+    vec2 edge = stick_deadzone(0.25f, 0.0f, 0.24f);
+    TEST_CHECK(t, edge.x > 0.0f && edge.x < 0.05f);  // ramps from zero, no jump
+    vec2 diag = stick_deadzone(1.0f, 1.0f, 0.24f);
+    TEST_NEAR(t, length(diag), 1.0f, 1e-5f);  // clamped to the unit circle
+}
+
+static const TestCase g_platform_tests[] = {
+    {"tick.fixed_clock_steady", test_fixed_clock_steady},
+    {"tick.fixed_clock_no_spiral", test_fixed_clock_no_spiral},
+    {"tick.fixed_clock_alpha", test_fixed_clock_alpha},
+    {"input.key_edges", test_input_edges},
+    {"input.mouse_once_per_tick", test_input_mouse_once_per_tick},
+    {"input.pad_edges", test_input_pad_edges},
+    {"input.stick_deadzone", test_stick_deadzone},
+};
