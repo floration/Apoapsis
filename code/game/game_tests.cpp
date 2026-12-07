@@ -5,6 +5,7 @@
 // they keep the tests meaningful when tuning/movement.cfg changes.
 
 #include "game/entities.cpp"
+#include "game/enemies.cpp"
 #include "game/player_move.cpp"
 #include "game/replay.cpp"
 #include "game/test_map.cpp"
@@ -1015,7 +1016,117 @@ static void test_techniques(TestContext* t) {
     TEST_CHECK(t, mantled);
     TEST_NEAR(t, s.pos.y, 2.2 + m.collision_skin, 0.02);
 }
+// Enemies: walkers keep to the ground (flat and round), spin stuns, stomps and pounds defeat
+// (dropping a shard), side contact hurts, flyers chase.
+static Entity test_enemy(u32 type, vec3 pos) {
+    Entity e = {};
+    e.type = type;
+    e.pos = pos;
+    e.dir = V3(0, 1, 0);
+    e.radius = entity_default_radius(type);
+    return e;
+}
+
+static void test_enemies(TestContext* t) {
+    MoveTuning m = test_tuning();
+    static GameplayState g;
+    PlayerState s = {};
+    PlayerCmd idle = cmd_none();
+    // A walker on flat ground stays on it and near home.
+    world_floor(&g_tw);
+    Entity w1 = test_enemy(ENT_WALKER, V3(0, 0.62f, 0));
+    gameplay_reset(&g, &w1, 1, V3(50, 0.02f, 50), 0);
+    SimWorld world = {&g_tw, nullptr, V3(50, 0.02f, 50), 0, nullptr, &g};
+    player_spawn(&s, V3(50, 0.02f, 50), 0, &m);
+    f32 far_from_home = 0, worst_height = 0;
+    for (u32 i = 0; i < 20000; ++i) {
+        sim_step(&s, &idle, &m, &world, TICK, nullptr);
+        const Entity* e = &g.entities.items[0];
+        far_from_home = maxf(far_from_home, length(e->pos - e->home));
+        worst_height = maxf(worst_height, absf(e->pos.y - e->radius));
+    }
+    TEST_CHECK(t, g.entities.live == 1 && far_from_home > 3.0f && far_from_home < 9.0f);
+    TEST_CHECK(t, worst_height < 0.05f);
+    // A walker on planet A follows its surface.
+    planet_map_build(&g_tmap, &g_tw);
+    coll_build_bvh(&g_tw);
+    vec3 a = V3(0, -8, -34);
+    Entity w2 = test_enemy(ENT_WALKER, a + V3(0, 10.62f, 0));
+    gameplay_reset(&g, &w2, 1, V3(0, 0.02f, 0), 0);
+    SimWorld pw = {&g_tw, &g_tmap.gravity, V3(0, 0.02f, 0), 0, nullptr, &g};
+    player_spawn(&s, V3(0, 0.02f, 0), 0, &m);
+    f32 worst_r = 0, moved = 0;
+    for (u32 i = 0; i < 10000; ++i) {
+        sim_step(&s, &idle, &m, &pw, TICK, nullptr);
+        const Entity* e = &g.entities.items[0];
+        worst_r = maxf(worst_r, absf(length(e->pos - a) - 10.6f));
+        moved = maxf(moved, length(e->pos - e->home));
+    }
+    TEST_CHECK(t, worst_r < 0.1f && moved > 3.0f);
+
+    // Combat on flat ground.
+    world_floor(&g_tw);
+    Entity defs[] = {test_enemy(ENT_WALKER, V3(0, 0.62f, -3)), test_enemy(ENT_WALKER, V3(20, 0.62f, 0))};
+    gameplay_reset(&g, defs, 2, V3(0, 0.02f, 0), 0);
+    g.entities.items[0].vel = g.entities.items[1].vel = V3(0, 0, 0);
+    // Spin next to the first: stunned. Touching it then defeats it and drops a shard.
+    player_spawn(&s, V3(0, 0.02f, -1.4f), 0, &m);
+    tick_n(&s, idle, 50, &m, &g_tw);
+    PlayerCmd spin = cmd_none();
+    spin.pressed = BTN_SPIN;
+    sim_step(&s, &spin, &m, &world, TICK, nullptr);
+    TEST_CHECK(t, (g.events & EV_STUN) && g.entities.items[0].state == ENEMY_STUNNED);
+    PlayerCmd walk = cmd_none(0);
+    walk.move_fwd = 1;
+    u32 stomps = 0;
+    for (u32 i = 0; i < 800; ++i) {
+        sim_step(&s, &walk, &m, &world, TICK, nullptr);
+        if (g.events & EV_STOMP) stomps++;
+    }
+    TEST_CHECK(t, stomps == 1 && g.shards_total == 1 && g.health == 3);
+    // Walking into an active walker from the side hurts.
+    gameplay_reset(&g, &defs[1], 1, V3(0, 0.02f, 0), 0);
+    player_spawn(&s, V3(17, 0.02f, 0), YAW_PLUS_X, &m);
+    walk.yaw = YAW_PLUS_X;
+    u32 hurt = 0;
+    for (u32 i = 0; i < 1500 && !hurt; ++i) {
+        g.entities.items[0].pos = g.entities.items[0].home;  // hold it still
+        sim_step(&s, &walk, &m, &world, TICK, nullptr);
+        if (g.events & EV_HURT) hurt++;
+    }
+    TEST_CHECK(t, hurt == 1 && g.health == 2);
+    // Falling onto one from above is a stomp: defeated, and you bounce up.
+    gameplay_reset(&g, &defs[1], 1, V3(0, 0.02f, 0), 0);
+    player_spawn(&s, V3(20, 3, 0), 0, &m);
+    bool stomped = false;
+    for (u32 i = 0; i < 1500 && !stomped; ++i) {
+        g.entities.items[0].pos = g.entities.items[0].home;  // hold it still
+        sim_step(&s, &idle, &m, &world, TICK, nullptr);
+        stomped = (g.events & EV_STOMP) != 0;
+    }
+    TEST_CHECK(t, stomped && s.vel.y > 8.0f && g.health == 3);
+    // A ground pound landing next to one defeats it.
+    gameplay_reset(&g, &defs[1], 1, V3(0, 0.02f, 0), 0);
+    player_spawn(&s, V3(18.2f, 4, 0), 0, &m);
+    PlayerCmd pound = cmd_none();
+    pound.pressed = BTN_POUND;
+    sim_step(&s, &pound, &m, &world, TICK, nullptr);
+    bool pounded = false;
+    for (u32 i = 0; i < 1500 && !pounded; ++i) {
+        g.entities.items[0].pos = g.entities.items[0].home;  // hold it still
+        sim_step(&s, &idle, &m, &world, TICK, nullptr);
+        pounded = (g.events & EV_STOMP) != 0;
+    }
+    TEST_CHECK(t, pounded && g.entities.live == 1);  // the enemy is gone; its shard remains
+    // A flyer chases the player when close.
+    Entity fl = test_enemy(ENT_FLYER, V3(0, 3, -8));
+    gameplay_reset(&g, &fl, 1, V3(0, 0.02f, 0), 0);
+    player_spawn(&s, V3(0, 0.02f, 0), 0, &m);
+    for (u32 i = 0; i < 1000; ++i) sim_step(&s, &idle, &m, &world, TICK, nullptr);
+    TEST_CHECK(t, g.entities.items[0].pos.z > -6.0f || (g.events & EV_HURT) || g.health < 3);
+}
 static const TestCase g_game_tests[] = {
+    {"game.enemies", test_enemies},
     {"move.techniques", test_techniques},
     {"game.gameplay", test_gameplay},
     {"coll.bvh_gather", test_bvh_gather},

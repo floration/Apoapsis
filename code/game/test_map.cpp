@@ -331,6 +331,11 @@ static void planet_map_extras(TestMap* m, CollWorld* w) {
     add_entity(m, ENT_HAZARD, V3(-30, 2.8f, -62), V3(0, 1, 0));
     add_entity(m, ENT_HAZARD, V3(-36.8f, -1, -62), V3(-1, 0, 0));
     add_entity(m, ENT_HEALTHUP, V3(30.5f, 4, -20), V3(1, 0, 0));
+    // Enemies: walkers patrolling planet A and the cube planet, a flyer between the planets.
+    add_entity(m, ENT_WALKER, V3(0, -8, -34) + normalize_or_zero(V3(-0.5f, 0.8f, 0.2f)) * 10.6f, V3(0, 1, 0));
+    add_entity(m, ENT_WALKER, V3(0, -8, -34) + normalize_or_zero(V3(0.3f, -0.2f, 0.9f)) * 10.6f, V3(0, 1, 0));
+    add_entity(m, ENT_WALKER, V3(-30, 2.6f, -59), V3(0, 1, 0));
+    add_entity(m, ENT_FLYER, V3(12, 4, -46), V3(0, 1, 0));
     // On the start area: a spinning disc, a platform sliding sideways and an elevator.
     add_kinematic(m, w, KIN_SPIN, V3(13, -0.5f, 0), V3(4, 0.5f, 4), V3(0, 1, 0), 0, 0, 0.6f, V3(0.9f, 0.4f, 0.4f));
     add_kinematic(m, w, KIN_SLIDE, V3(0, 1.5f, 9), V3(2, 0.25f, 2), V3(1, 0, 0), 8, 6, 0, V3(0.9f, 0.8f, 0.3f));

@@ -661,6 +661,7 @@ void sim_step(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const S
     player_tick_world(s, cmd, m, world, dt, dbg);
     GameplayState* g = world->play;
     if (g) gameplay_step(g, s, m, dt);
+    if (g) enemies_step(g, s, m, world, dt);
     bool bad = !std::isfinite(s->pos.x) || !std::isfinite(s->pos.y) || !std::isfinite(s->pos.z) ||
                !std::isfinite(s->vel.x) || !std::isfinite(s->vel.y) || !std::isfinite(s->vel.z);
     bool fell = world->grav ? s->void_time > m->void_time_s : s->pos.y < m->void_height;

@@ -138,6 +138,11 @@ for i in range(12):  # a ring of shards around Verdant
 ent("Checkpoint", "checkpoint", (0, 34, 1.05))
 ent("CoreEmber", "core", (24, 56, 10.5))
 ent("HealthUp", "healthup", (28.5, 18, -4))
+# Enemies: walkers patrol Verdant (they follow its gravity), a flyer guards Ember's Core.
+ent("Walker1", "walker", (0, 34 - 9.6, -8))
+ent("Walker2", "walker", (-6.8, 34, -8 + 6.8))
+ent("Walker3", "walker", (-28, 60, 3.6))
+ent("Flyer1", "flyer", (20, 52, 12))
 ent("Hazard1", "hazard", (-28, 60, 3.8))
 ent("Hazard2", "hazard", (-34.8, 60, -2))
 # A launch pad on Verdant's flank, aimed between "up" and the direction of Ember.

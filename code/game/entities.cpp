@@ -15,7 +15,12 @@ void gameplay_reset(GameplayState* g, const Entity* defs, u32 count, vec3 spawn_
     g->entities.clear();
     for (u32 i = 0; i < count; ++i) {
         if (defs[i].type >= ENT_TYPE_COUNT) continue;
-        g->entities.add(defs[i]);
+        Entity e = defs[i];
+        e.home = e.pos;  // enemies wander from here
+        e.vel = V3(0, 0, 0);
+        e.timer = 0.0f;
+        e.state = ENEMY_ACTIVE;
+        g->entities.add(e);
         if (defs[i].type == ENT_SHARD) g->shards_total += 1;
         if (defs[i].type == ENT_CORE) g->cores_total += 1;
     }
