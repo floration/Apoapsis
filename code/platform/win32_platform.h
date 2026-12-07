@@ -50,14 +50,20 @@ bool raw_mouse_take(RawMouse* m, f32* dx, f32* dy, f32* wheel_notches, i64* firs
 
 // XInput, loaded at runtime from xinput1_4.dll (no import library needed).
 typedef DWORD WINAPI XInputGetStateFn(DWORD index, XINPUT_STATE* state);
+typedef DWORD WINAPI XInputSetStateFn(DWORD index, XINPUT_VIBRATION* vibration);
 
 struct XInputPads {
     XInputGetStateFn* get_state;
+    XInputSetStateFn* set_state;
+    f64 rumble_until;  // QPC seconds when the current rumble stops
+    bool rumbling;
     u32 active;  // pad index currently driving input, or 4 for none
     f64 next_probe[4];
 };
 
 void xinput_init(XInputPads* pads);
+// Rumble on the active pad (0..1 motors) for seconds; xinput_poll stops it afterwards.
+void xinput_rumble(XInputPads* pads, f64 now, f32 low, f32 high, f32 seconds);
 // Polls the active pad (and probes for new ones at most once a second).
 void xinput_poll(XInputPads* pads, f64 now_seconds, PadState* out);
 

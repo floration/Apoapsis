@@ -68,6 +68,9 @@ set GLSLFLAGS=-O
 :flags_done
 
 echo [build] %CONFIG% %TARGET%  (Vulkan SDK %VULKAN_SDK%)
+rem Definition of Done: only project, C++ standard, Windows SDK and Vulkan headers.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\code\tools\check_includes.ps1" "%ROOT%\code"
+if errorlevel 1 echo [build] WARNING: the include rule is broken, see above
 if /I "%TARGET%"=="test" goto test
 if /I "%TARGET%"=="exe" goto exe
 if /I "%TARGET%"=="assets" goto assets

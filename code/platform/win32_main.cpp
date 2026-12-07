@@ -12,6 +12,8 @@
 
 #include "platform/win32_include.h"
 
+#include <algorithm>
+
 #include "core/core_cfg.cpp"
 #include "core/core_log.cpp"
 #include "core/core_test.cpp"
@@ -416,6 +418,11 @@ static void autobake_poll(f64 now) {
     }
 }
 
+static XInputPads* g_pads;
+static void api_rumble(f32 low, f32 high, f32 seconds) {
+    if (g_pads) xinput_rumble(g_pads, now_seconds(), low, high, seconds);
+}
+
 static u32 api_create_mesh(const char* key, const f32* vertices, u32 vertex_count, const u32* indices, u32 index_count) {
     return g_renderer ? renderer_create_mesh(g_renderer, key, vertices, vertex_count, indices, index_count) : MESH_INVALID;
 }
@@ -518,7 +525,20 @@ static void forward_tuning(void* user, const char* file, const char* text, u64 l
              max_ticks_for(t));
         return;  // engine-only file
     }
-    if (strcmp(file, "audio.cfg") == 0) {
+    if (strcmp(file, "graphics.cfg") == 0) {
+        // Quality settings (for integrated GPUs): MSAA, sun shadows, bloom. Apply live.
+        f32 msaa = 4, shadows = 1, bloom = 1;
+        CfgBinding b[] = {{"msaa", &msaa}, {"shadows", &shadows}, {"bloom", &bloom}};
+        CfgApplyResult r = cfg_apply(text, length, b, ARRAY_COUNT(b));
+        if (r.first_problem[0]) LOGW("tuning graphics.cfg: %s", r.first_problem);
+        if (g_renderer) {
+            renderer_set_msaa(g_renderer, (u32)msaa);
+            g_renderer->shadows_off = shadows < 0.5f;
+            g_renderer->bloom_off = bloom < 0.5f;
+        }
+        LOGI("tuning graphics.cfg: MSAA %ux, shadows %s, bloom %s", (u32)msaa, shadows >= 0.5f ? "on" : "off", bloom >= 0.5f ? "on" : "off");
+        return;  // engine-only file
+    }    if (strcmp(file, "audio.cfg") == 0) {
         AudioTuning t = audio_default_tuning();
         CfgBinding b[] = {{"master_volume", &t.master_volume},
                           {"speed_of_sound", &t.speed_of_sound},
@@ -598,6 +618,12 @@ static void draw_engine_hud(f32* y_out, const Renderer* r, const FixedClock* clo
         dd_text(&g_dd, x, y, red, line);
     }
     y += lh;
+    if (r->ts_pool) {
+        str_format(line, sizeof(line), "GPU %.2f ms  (shadow %.2f  scene %.2f  post %.2f)  |  budget 6.94 ms for 144 fps  |  meshes %u drawn, %u culled", r->gpu_ms[3], r->gpu_ms[0],
+                   r->gpu_ms[1], r->gpu_ms[2], r->drawn_last, r->culled_last);
+        dd_text(&g_dd, x, y, r->gpu_ms[3] > 6.94 ? yellow : grey, line);
+        y += lh;
+    }
     if (r->validation) {
         str_format(line, sizeof(line), "Vulkan validation: %ld errors, %ld warnings", r->validation_errors,
                    r->validation_warnings);
@@ -643,6 +669,56 @@ static void take_foreground(HWND hwnd) {
     SetActiveWindow(hwnd);
     SetFocus(hwnd);
     if (attached) AttachThreadInput(fg_thread, me, FALSE);
+}
+
+// --perf: a 20 s benchmark of the default level for the Definition of Done ("holds frame-time
+// budget in the perf test scene"). The camera turns at 60 deg/s so the view sweeps the level;
+// the first 2 s are warm-up. Results go to the log and logs\perf.log, then the game quits.
+struct PerfRun {
+    f32 frames[400000];
+    u32 count;
+    f64 gpu_sum[4];
+    u32 gpu_n;
+    bool done;
+};
+static PerfRun perf_run;
+static wchar_t g_perf_log[MAX_PATH];
+
+static void perf_run_frame(PerfRun* p, f64 t, f64 frame_ms, const RenderFrame* rf, InputAccum* input, const Renderer* r, Win32Window* window) {
+    if (p->done) return;
+    if (rf->look_rad_per_count > 0.0f) input_mouse_delta(input, (f32)(deg_to_rad(60.0f) * frame_ms * 0.001 / rf->look_rad_per_count), 0.0f);
+    if (t < 2.0) return;
+    if (t < 22.0) {
+        if (p->count < ARRAY_COUNT(p->frames)) p->frames[p->count++] = (f32)frame_ms;
+        for (u32 k = 0; k < 4; ++k) p->gpu_sum[k] += r->gpu_ms[k];
+        p->gpu_n += 1;
+        return;
+    }
+    p->done = true;
+    window->quit_requested = true;
+    if (!p->count) return;
+    std::sort(p->frames, p->frames + p->count);
+    f64 sum = 0;
+    for (u32 i = 0; i < p->count; ++i) sum += p->frames[i];
+    f64 avg = sum / p->count, p50 = p->frames[p->count / 2], p99 = p->frames[(u32)((f64)p->count * 0.99)], worst = p->frames[p->count - 1];
+    f64 gpu = p->gpu_n ? p->gpu_sum[3] / p->gpu_n : 0.0;
+    char text[1024];
+    u32 n = str_format(text, sizeof(text),
+                       "Apoapsis perf run (%s, %s): %u frames over 20 s\r\n"
+                       "frame ms: avg %.3f  p50 %.3f  p99 %.3f  worst %.3f  (avg %.0f fps)\r\n"
+                       "GPU ms:   total %.3f  shadow %.3f  scene %.3f  post %.3f\r\n"
+                       "144 fps budget (6.94 ms, p99): %s\r\n"
+                       "60 fps budget (16.7 ms, p99):  %s\r\n",
+                       APO_BUILD_CONFIG, r->phys_props.deviceName, p->count, avg, p50, p99, worst, 1000.0 / avg, gpu,
+                       p->gpu_n ? p->gpu_sum[0] / p->gpu_n : 0.0, p->gpu_n ? p->gpu_sum[1] / p->gpu_n : 0.0,
+                       p->gpu_n ? p->gpu_sum[2] / p->gpu_n : 0.0, p99 <= 6.94 ? "PASS" : "FAIL", p99 <= 16.7 ? "PASS" : "FAIL");
+    LOGI("%s", text);
+    HANDLE h = CreateFileW(g_perf_log, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD w;
+        WriteFile(h, text, n, &w, nullptr);
+        CloseHandle(h);
+    }
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
@@ -703,6 +779,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
 
     window.resized = false;  // the swapchain was just created at the current size
     if (cmdline && wcsstr(cmdline, L"--live")) live_start(paths.root, window.hwnd);
+    bool perf_mode = cmdline && wcsstr(cmdline, L"--perf");
+    wsprintfW(g_perf_log, L"%s\\perf.log", paths.logs);
+    if (perf_mode) LOGI("--perf: 20 s benchmark of the default level, then quit (results in logs\\perf.log)");
     g_audio = audio_init(&permanent);
     dd_init(&g_dd, &permanent, MAX_LINE_VERTICES, MAX_TEXT_VERTICES);
     FontAtlas font = {};
@@ -729,6 +808,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     engine.read_asset = api_read_asset;
     engine.create_mesh = api_create_mesh;
     engine.asset_time = api_asset_time;
+    engine.rumble = api_rumble;
     wsprintfW(g_autobake.src_dir, L"%s\\assets_src\\levels", paths.root);
     wsprintfW(g_autobake.dst_dir, L"%s\\assets\\levels", paths.root);
     wsprintfW(g_autobake.baker, L"%s\\bake.exe", paths.exe_dir);
@@ -756,6 +836,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
 
     XInputPads pads;
     xinput_init(&pads);
+    g_pads = &pads;
     FixedClock clock;
     fixed_clock_init(&clock, g_engine_tuning.tick_hz, max_ticks_for(g_engine_tuning));
     g_engine_tuning.changed = false;
@@ -839,6 +920,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
 
         // Mouse motion so far goes to the next tick.
         take_raw_mouse(&raw_mouse, &input, &pending_motion_since);
+        if (perf_mode) perf_run_frame(&perf_run, now - session_start, frame_ms, render_frame, &input, renderer, &window);
 
         // Fixed-rate simulation. A changed engine.cfg restarts the clock at the new rate.
         if (g_engine_tuning.changed) {
@@ -895,7 +977,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
         f32 yaw = render_frame->camera_yaw, pitch = render_frame->camera_pitch;
         if (render_frame->look_rad_per_count > 0.0f && window.mouse_captured) {
             yaw -= input.mouse_dx * render_frame->look_rad_per_count;
-            pitch = clampf(pitch - input.mouse_dy * render_frame->look_rad_per_count, -render_frame->pitch_limit_rad,
+            f32 sign = render_frame->look_pitch_sign < 0.0f ? -1.0f : 1.0f;
+            pitch = clampf(pitch - sign * input.mouse_dy * render_frame->look_rad_per_count, -render_frame->pitch_limit_rad,
                            render_frame->pitch_limit_rad);
         }
         if (game.dll)
@@ -952,6 +1035,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
             char audio_line[160];
             audio_status(g_audio, audio_line, sizeof(audio_line));
             LOGI("%s", audio_line);
+            if (renderer->ts_pool)
+                LOGI("gpu: %.3f ms (shadow %.3f, scene %.3f, post %.3f)", renderer->gpu_ms[3], renderer->gpu_ms[0], renderer->gpu_ms[1],
+                     renderer->gpu_ms[2]);
             perf_reset(&perf, now, clock.dropped_ticks);
             g_pacer.max_read_to_submit = g_pacer.max_submit_to_done = 0.0;
         }

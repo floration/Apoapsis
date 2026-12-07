@@ -20,6 +20,10 @@
 
 #include "core/core_cfg.h"
 #include "game/game_api.h"
+#include "game/console.h"
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
 
 #ifndef APO_GIT_HASH
 #define APO_GIT_HASH "unknown"
@@ -29,7 +33,7 @@
 #endif
 
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 14u
+#define GAME_STATE_LAYOUT 15u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {
@@ -61,6 +65,13 @@ struct CameraTuning {
     f32 fly_accel;
     f32 pad_look_deg_per_s;
     f32 pitch_limit_deg;
+    // Comfort and controller options (M6).
+    f32 mouse_invert_y, pad_invert_y;  // 1 inverts
+    f32 pad_look_exponent;             // stick response curve (1 linear, 2 finer aim near centre)
+    f32 fov_kick;                      // extra FOV degrees per m/s above 10 m/s (0 = off)
+    f32 fov_kick_max;
+    f32 gravity_indicator;             // 1 shows a small arrow for which way is down
+    f32 rumble;                        // controller rumble strength 0..1
 };
 
 enum GameMode : u32 {
@@ -104,6 +115,19 @@ struct GameState {
     u32 hop_chain;      // consecutive hops without friction
     u32 landed_tick;
     u32 respawns_seen;
+    f32 fov_now;  // smoothed FOV kick
+
+    // Debug tools: console, speed graph, replay scrubber.
+    ConsoleState console;
+    CfgBinding* tuning_capture;  // apply_tuning copies bindings here instead of applying (console)
+    u32 tuning_capture_cap, tuning_capture_count;
+    bool tuning_partial;         // a one-line set from the console: missing keys are expected
+    bool god;
+    u32 console_key;             // a key the console wants pressed next tick (R / N)
+    f32 speed_hist[250];         // tangential speed every 20 ms (5 s)
+    u32 speed_hist_pos;
+    bool play_paused;
+    f32 play_speed, play_accum;
 
     // Speed challenges: best times, the best run's ghost, and the run being recorded.
     TrialBook trial_book;
@@ -175,7 +199,7 @@ static const char* build_tag() { return APO_GIT_HASH " " APO_BUILD_CONFIG; }
 // in tuning/*.cfg and a warning is logged for any key a file does not set.
 static void set_fallback_tuning(GameState* s) {
     s->scene = {35, 50, 1.0f, 0.35f, 1.0f, 1.2f, 1.12f, 0.08f, 1.0f, 1.0f};
-    s->cam = {120, 0.05f, 2.0f, 0.022f, 8, 3, 12, 180, 89};
+    s->cam = {120, 0.05f, 2.0f, 0.022f, 8, 3, 12, 180, 89, 0, 0, 1.6f, 0, 15, 1, 0.6f};
     MoveTuning& m = s->move;
     m = {};
     m.tick_rate_hz = 1000;
@@ -467,7 +491,12 @@ static void on_load(GameMemory* memory, const EngineApi* engine) {
 }
 
 static void apply_tuning(GameState* s, const char* file, const char* text, u64 len, const CfgBinding* b, u32 n) {
+    if (s->tuning_capture) {  // the console is listing bindings
+        for (u32 i = 0; i < n && s->tuning_capture_count < s->tuning_capture_cap; ++i) s->tuning_capture[s->tuning_capture_count++] = b[i];
+        return;
+    }
     CfgApplyResult r = cfg_apply(text, len, b, n);
+    if (s->tuning_partial && !r.unknown_keys && !r.bad_values && !r.bad_lines) r.first_problem[0] = 0;
     s->tuning_events += 1;
     str_format(s->last_tuning_file, sizeof(s->last_tuning_file), "%s", file);
     if (r.first_problem[0]) {
@@ -507,6 +536,13 @@ static void on_tuning(GameMemory* memory, const char* file, const char* text, u6
             {"fly_accel", &c->fly_accel},
             {"pad_look_deg_per_s", &c->pad_look_deg_per_s},
             {"pitch_limit_deg", &c->pitch_limit_deg},
+            {"mouse_invert_y", &c->mouse_invert_y},
+            {"pad_invert_y", &c->pad_invert_y},
+            {"pad_look_exponent", &c->pad_look_exponent},
+            {"fov_kick", &c->fov_kick},
+            {"fov_kick_max", &c->fov_kick_max},
+            {"gravity_indicator", &c->gravity_indicator},
+            {"rumble", &c->rumble},
         };
         apply_tuning(s, file, text, len, b, ARRAY_COUNT(b));
         c->fov_deg = clampf(c->fov_deg, 60.0f, 140.0f);
@@ -587,12 +623,16 @@ static void update_look(GameState* s, const TickInput* in, f32 dt) {
     if (in->mouse_captured) {
         f32 rad_per_count = deg_to_rad(c.mouse_deg_per_count * c.mouse_sensitivity);
         s->look_yaw -= in->mouse_dx * rad_per_count;
-        s->look_pitch -= in->mouse_dy * rad_per_count;
+        s->look_pitch -= in->mouse_dy * rad_per_count * (c.mouse_invert_y > 0.5f ? -1.0f : 1.0f);
     }
     s->pad_yaw_rate = s->pad_pitch_rate = 0.0f;
     if (in->pad.connected) {
-        s->pad_yaw_rate = -in->pad.right_stick.x * deg_to_rad(c.pad_look_deg_per_s);
-        s->pad_pitch_rate = in->pad.right_stick.y * deg_to_rad(c.pad_look_deg_per_s);
+        // Response curve: magnitude^exponent keeps the direction, so small deflections aim finely.
+        vec2 st = in->pad.right_stick;
+        f32 mag = length(st);
+        f32 curved = mag > 0.0f ? std::pow(minf(mag, 1.0f), maxf(c.pad_look_exponent, 0.2f)) / mag : 0.0f;
+        s->pad_yaw_rate = -st.x * curved * deg_to_rad(c.pad_look_deg_per_s);
+        s->pad_pitch_rate = st.y * curved * deg_to_rad(c.pad_look_deg_per_s) * (c.pad_invert_y > 0.5f ? -1.0f : 1.0f);
         s->look_yaw += s->pad_yaw_rate * dt;
         s->look_pitch += s->pad_pitch_rate * dt;
     }
@@ -687,7 +727,21 @@ static void save_replay(GameState* s) {
     set_replay_msg(s, msg);
 }
 
+// Seeks playback to 	arget ticks: back to the start, then re-simulate (deterministic).
+static void replay_seek(GameState* s, u32 target) {
+    if (target > s->play.h.tick_count) target = s->play.h.tick_count;
+    s->pb = {};
+    s->player = s->play.h.start;
+    if (s->play.h.has_gameplay) memcpy(&s->gameplay, &s->play.h.gameplay, sizeof(GameplayState));
+    while (s->pb.index < target && replay_step(&s->play, &s->pb, &s->player, &s->sim, nullptr)) {
+    }
+    s->eye = s->eye_prev = player_eye(&s->player);
+}
+
 static void begin_playback(GameState* s) {
+    s->play_paused = false;
+    s->play_speed = 1.0f;
+    s->play_accum = 0.0f;
     if (s->play.h.map_id != s->map_id && s->play.h.map_id < MAP_COUNT) {
         s->map_id = s->play.h.map_id;
         build_world(s);
@@ -794,6 +848,8 @@ static void movement_sound_events(GameState* s, f32 dt, f32 vup_before, bool gro
             LOGI("boss defeated: %s", boss_display_name(b->kind));
         }
     }
+    if ((ev & (EV_HURT | EV_FELL)) && g_engine->rumble) g_engine->rumble(0.8f * s->cam.rumble, 0.6f * s->cam.rumble, 0.25f);
+    if ((ev & EV_STOMP) && g_engine->rumble) g_engine->rumble(0.3f * s->cam.rumble, 0.5f * s->cam.rumble, 0.1f);
     if (ev & EV_HURT) {
         queue_sound(s, SOUND_HURT, head, 0.6f, 1.0f);
         banner("OUCH");
@@ -811,7 +867,10 @@ static void movement_sound_events(GameState* s, f32 dt, f32 vup_before, bool gro
     if (s->dbg.spun) queue_sound(s, SOUND_LAUNCH, p.pos + p.up, 0.35f, 2.2f);
     if (s->dbg.wall_jumped) queue_sound(s, SOUND_JUMP, p.pos, 0.55f, 1.25f);
     if (s->dbg.mantled) queue_sound(s, SOUND_STEP, p.pos, 0.5f, 0.8f);
-    if (s->dbg.pound_landed) queue_sound(s, SOUND_LAND, p.pos, 1.0f, 0.7f);
+    if (s->dbg.pound_landed) {
+        queue_sound(s, SOUND_LAND, p.pos, 1.0f, 0.7f);
+        if (g_engine->rumble) g_engine->rumble(0.9f * s->cam.rumble, 0.3f * s->cam.rumble, 0.18f);
+    }
     if (s->dbg.jumped && s->hop_chain > chain_before && chain_before > 0 && s->last_hop_gain > 0.0f)
         queue_sound(s, SOUND_HOP, p.pos + p.up * 1.0f, 0.22f, 1.0f + 0.04f * (f32)(s->hop_chain < 10 ? s->hop_chain : 10));
     if (s->dbg.landed && !grounded_before) {
@@ -819,6 +878,7 @@ static void movement_sound_events(GameState* s, f32 dt, f32 vup_before, bool gro
         if (impact > 1.5f) {
             f32 g = clampf(impact / 14.0f, 0.15f, 1.0f);
             queue_sound(s, SOUND_LAND, p.pos, g, 1.1f - 0.2f * g);
+            if (g > 0.4f && g_engine->rumble) g_engine->rumble(0.5f * g * s->cam.rumble, 0.2f * g * s->cam.rumble, 0.12f);
         }
         s->step_dist = 0.0f;
     }
@@ -874,8 +934,26 @@ static void add_movement_sounds(GameState* s, const FrameInput* in, RenderFrame*
     }
 }
 
-static void tick(GameMemory* memory, const TickInput* in) {
+#include "game/console.cpp"
+
+static void tick(GameMemory* memory, const TickInput* in_raw) {
     GameState* s = get_state(memory);
+    // The console swallows the keyboard and mouse while it is open.
+    static TickInput blank;
+    const TickInput* in = in_raw;
+    if (console_tick(memory, s, &s->console, in_raw) || s->console_key) {
+        blank = *in_raw;
+        memset(blank.key_down, 0, sizeof(blank.key_down));
+        memset(blank.key_pressed, 0, sizeof(blank.key_pressed));
+        memset(blank.key_released, 0, sizeof(blank.key_released));
+        blank.mouse_dx = blank.mouse_dy = blank.mouse_wheel = 0.0f;
+        if (s->console_key) {
+            blank.key_pressed[s->console_key] = 1;
+            s->console_key = 0;
+        }
+        in = &blank;
+    }
+    if (s->god) s->gameplay.invulnerable = maxf(s->gameplay.invulnerable, 0.5f);
     f32 dt = in->dt;
     s->ticks += 1;
     if (dt != s->tick_dt) {
@@ -974,10 +1052,29 @@ static void tick(GameMemory* memory, const TickInput* in) {
     bool grounded_before = (s->player.flags & PF_GROUNDED) != 0;
     u32 chain_before = s->hop_chain;
     if (s->mode == MODE_REPLAY) {
-        if (!replay_step(&s->play, &s->pb, &s->player, &s->sim, &s->dbg)) {
-            finish_playback(s, false);
-        } else if (s->pb.index >= s->play.h.tick_count) {
-            finish_playback(s, false);
+        // Replay scrubber: Space pause, Left/Right -/+2 s, Up/Down speed, , and . step while paused.
+        const u32 KEY_LEFT = 0x25, KEY_UP = 0x26, KEY_RIGHT = 0x27, KEY_DOWN = 0x28, KEY_COMMA = 0xBC, KEY_PERIOD = 0xBE;
+        if (in->key_pressed[KEY_SPACE]) s->play_paused = !s->play_paused;
+        if (in->key_pressed[KEY_UP]) s->play_speed = minf(s->play_speed * 2.0f, 8.0f);
+        if (in->key_pressed[KEY_DOWN]) s->play_speed = maxf(s->play_speed * 0.5f, 0.25f);
+        i64 two_s = (i64)(2.0f / s->play.h.dt);
+        i64 target = -1;
+        if (in->key_pressed[KEY_LEFT]) target = (i64)s->pb.index - two_s;
+        if (in->key_pressed[KEY_RIGHT]) target = (i64)s->pb.index + two_s;
+        if (s->play_paused && in->key_pressed[KEY_COMMA]) target = (i64)s->pb.index - 1;
+        u32 steps = 0;
+        if (target >= 0 || in->key_pressed[KEY_LEFT]) {
+            replay_seek(s, (u32)(target < 0 ? 0 : target));
+        } else if (s->play_paused) {
+            steps = in->key_pressed[KEY_PERIOD] ? 1u : 0u;
+        } else {
+            s->play_accum += s->play_speed;
+            steps = (u32)s->play_accum;
+            s->play_accum -= (f32)steps;
+        }
+        for (u32 k = 0; k < steps && s->mode == MODE_REPLAY; ++k) {
+            if (!replay_step(&s->play, &s->pb, &s->player, &s->sim, &s->dbg) || s->pb.index >= s->play.h.tick_count)
+                finish_playback(s, false);
         }
     } else if (s->mode == MODE_NOCLIP) {
         update_look(s, in, dt);
@@ -1018,6 +1115,7 @@ static void tick(GameMemory* memory, const TickInput* in) {
 
     f32 speed = player_tangent_speed(&s->player);
     if (speed > s->max_speed) s->max_speed = speed;
+    if (s->ticks % 20 == 0) s->speed_hist[s->speed_hist_pos++ % ARRAY_COUNT(s->speed_hist)] = speed;
     u32 ref_ticks = (u32)(0.1f / dt + 0.5f);
     if (s->ticks - s->speed_ref_tick >= ref_ticks) {
         s->speed_ref = speed;
@@ -1174,7 +1272,14 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
     out->pitch_limit_rad = limit;
     out->camera_rot = out->camera_basis * quat_axis_angle(V3(0, 1, 0), out->camera_yaw) *
                       quat_axis_angle(V3(1, 0, 0), out->camera_pitch);
-    out->fov_x_deg = s->cam.fov_deg;
+    {
+        // Optional speed FOV kick (comfort option, off by default).
+        f32 sp = player_tangent_speed(&s->player);
+        f32 kick = clampf((sp - 10.0f) * s->cam.fov_kick, 0.0f, s->cam.fov_kick_max);
+        s->fov_now += (kick - s->fov_now) * minf(in->frame_dt * 6.0f, 1.0f);
+        out->fov_x_deg = minf(s->cam.fov_deg + s->fov_now, 150.0f);
+        out->look_pitch_sign = s->cam.mouse_invert_y > 0.5f ? -1.0f : 1.0f;
+    }
     out->near_z = s->cam.near_z;
     const SceneTuning& sc = s->scene;
     f32 sy = deg_to_rad(sc.sun_yaw_deg), sp = deg_to_rad(sc.sun_pitch_deg);
@@ -1327,6 +1432,17 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
                 boss_draw_mesh(out, MESH_ATMOSPHERE, gs.pos + gs.up * h, quat_identity(), V3(0.45f, 0.45f, 0.45f), V4(0.4f, 0.9f, 1.0f, 1.6f));
             }
         }
+    }    // Gravity indicator (comfort option): a small arrow low in the view pointing the way down.
+    if (s->cam.gravity_indicator > 0.5f && s->mode != MODE_NOCLIP) {
+        vec3 eye = out->camera_pos;
+        quat view = out->camera_rot;
+        vec3 vf = quat_rotate(view, V3(0, 0, -1)), vr = quat_rotate(view, V3(1, 0, 0)), vu = quat_rotate(view, V3(0, 1, 0));
+        vec3 base = eye + vf * 0.6f + vr * 0.32f - vu * 0.16f;
+        vec3 down = -s->player.up;
+        bool in_void = s->player.void_time > 0.0f;
+        vec4 col = in_void ? V4(1.0f, 0.4f, 0.3f, 0.9f) : V4(0.5f, 0.9f, 1.0f, 0.8f);
+        e->draw_arrow(base - down * 0.035f, base + down * 0.035f, col);
+        e->draw_sphere(base, 0.012f, col);
     }    draw_bosses(s, e, out, (f32)((f64)s->ticks * (f64)s->tick_dt));
 
     // Debug overlay: contacts and normals of the last tick, ground normal, velocity.
@@ -1339,6 +1455,27 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
         vec3 feet = p.pos;
         if (p.flags & PF_GROUNDED) e->draw_arrow(feet, feet + p.ground_normal * 0.6f, V4(0.3f, 1, 0.4f, 1));
         e->draw_arrow(feet + p.up * 0.05f, feet + p.up * 0.05f + p.vel * 0.2f, V4(1, 0.9f, 0.2f, 1));
+        // Speed graph (last 5 s) as text bars, bottom left.
+        {
+            const u32 COLS = 50, ROWS = 6;
+            f32 top = 1.0f;
+            for (u32 i = 0; i < ARRAY_COUNT(s->speed_hist); ++i) top = maxf(top, s->speed_hist[i]);
+            f32 lh2 = in->text_line_height;
+            f32 gx = 12.0f * (lh2 / 16.0f), gy = in->screen_height - lh2 * (ROWS + 9.0f);
+            for (u32 row = 0; row < ROWS; ++row) {
+                char bars[64];
+                for (u32 col = 0; col < COLS; ++col) {
+                    u32 idx = (s->speed_hist_pos + ARRAY_COUNT(s->speed_hist) - COLS * 5 + col * 5) % ARRAY_COUNT(s->speed_hist);
+                    f32 level = s->speed_hist[idx] / top * (f32)ROWS;
+                    bars[col] = level >= (f32)(ROWS - row) ? '#' : (level >= (f32)(ROWS - row) - 0.5f ? '.' : ' ');
+                }
+                bars[COLS] = 0;
+                e->draw_text(gx, gy + lh2 * (f32)row, V4(0.5f, 1.0f, 0.6f, 0.8f), bars);
+            }
+            char label[64];
+            str_format(label, sizeof(label), "speed, last 5 s (top %.1f m/s)", top);
+            e->draw_text(gx, gy + lh2 * (f32)ROWS, V4(0.5f, 1.0f, 0.6f, 0.8f), label);
+        }
         // Gravity: field shapes and the pull where you stand.
         if (s->map.has_gravity) {
             for (u32 i = 0; i < s->map.gravity.count; ++i) {
@@ -1421,7 +1558,7 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
     str_format(text, sizeof(text),
                "%s  |  %s  |  %s  |  speed %.2f m/s  max %.2f  vertical %+.2f  |  jumps %u  respawns %u\n"
                "pos %.2f %.2f %.2f  |  %s  |  game.dll load #%u  state %.1f MB  |  tuning %u events, last %s: %s\n"
-               "WASD move  Space/wheel jump  Ctrl/C crouch (slide at speed)  E/RMB spin  Q ground pound  R respawn  N noclip  F4 overlay  "
+               "` console  F4 overlay+speed graph  WASD move  Space/wheel jump  Ctrl/C crouch (slide at speed)  E/RMB spin  Q ground pound  R respawn  N noclip  F4 overlay  "
                "F7 save replay  F9 instant replay  Shift+F9 play saved  M switch map",
                current_map_name(s), mode, state_name(&p), speed, s->max_speed, dot(p.vel, p.up), p.jumps, p.respawns, p.pos.x, p.pos.y,
                p.pos.z, rec, s->load_count, (f64)sizeof(GameState) / (1024.0 * 1024.0), s->tuning_events,
@@ -1432,6 +1569,12 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
         e->draw_text(x, y + lh * 3.2f, bad ? V4(1, 0.4f, 0.35f, 1) : V4(0.45f, 1.0f, 0.5f, 1), s->replay_msg);
     }
 
+    console_draw(&s->console, e, in);
+    if (s->mode == MODE_REPLAY) {
+        char hint[128];
+        str_format(hint, sizeof(hint), "REPLAY %s x%.2g   Space pause  Left/Right -/+2 s  Up/Down speed  , . step  F9 stop", s->play_paused ? "paused" : "playing", (f64)s->play_speed);
+        e->draw_text(cx - cw * (f32)strlen(hint) * 0.5f, in->screen_height - lh * 4.5f, V4(0.6f, 0.9f, 1, 0.9f), hint);
+    }
     if (!in->mouse_captured && s->mode != MODE_REPLAY) {
         const char* hint = "Click the window to capture the mouse";
         f32 w = (f32)strlen(hint) * cw;
