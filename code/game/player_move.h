@@ -127,6 +127,8 @@ struct SimWorld {
 void gameplay_step(GameplayState* g, PlayerState* p, const MoveTuning* m, f32 dt);
 // Enemies: movement and combat with the player (game/enemies.cpp).
 void enemies_step(GameplayState* g, PlayerState* p, const MoveTuning* m, const SimWorld* world, f32 dt);
+// Bosses: state machines, projectiles, gravity override (game/bosses.cpp).
+void bosses_step(GameplayState* g, PlayerState* p, const MoveTuning* m, const SimWorld* world, f32 dt);
 
 void player_spawn(PlayerState* s, vec3 pos, f32 yaw, const MoveTuning* m);
 // Turns a just-spawned player to stand along the gravity at its position (no-op in the void).
