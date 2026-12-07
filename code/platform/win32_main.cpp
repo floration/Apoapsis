@@ -510,6 +510,22 @@ static void draw_engine_hud(f32* y_out, const Renderer* r, const FixedClock* clo
     *y_out = y;
 }
 
+// Brings the window to the front even when Windows' foreground lock would refuse a plain
+// SetForegroundWindow (e.g. launched from a shortcut through play.bat): briefly attach our input
+// queue to the current foreground window's thread, which makes the request count as its own.
+static void take_foreground(HWND hwnd) {
+    HWND fg = GetForegroundWindow();
+    DWORD me = GetCurrentThreadId();
+    DWORD fg_thread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    bool attached = fg_thread && fg_thread != me && AttachThreadInput(fg_thread, me, TRUE);
+    ShowWindow(hwnd, SW_SHOW);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    SetActiveWindow(hwnd);
+    SetFocus(hwnd);
+    if (attached) AttachThreadInput(fg_thread, me, FALSE);
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     QueryPerformanceFrequency(&g_qpc_freq);
     QueryPerformanceCounter(&g_qpc_start);
@@ -567,11 +583,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     }
 
     window.resized = false;  // the swapchain was just created at the current size
-    // Take focus and the mouse at start so the game is playable without a click (owner request).
-    ShowWindow(window.hwnd, SW_SHOW);
-    SetForegroundWindow(window.hwnd);
-    SetFocus(window.hwnd);
-    win32_set_mouse_capture(&window, true);
     dd_init(&g_dd, &permanent, MAX_LINE_VERTICES, MAX_TEXT_VERTICES);
     FontAtlas font = {};
     u32 font_dpi = window.dpi ? window.dpi : 96;
@@ -636,6 +647,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
     RawMouse raw_mouse;
     raw_mouse_start(&raw_mouse);
     window.raw_mouse = &raw_mouse;
+    // Take focus and the mouse at start so the game is playable without a click (owner request).
+    // Must come after the raw mouse thread exists, or capture never reaches it and look is dead.
+    take_foreground(window.hwnd);
+    LOGI("startup focus: %s", GetForegroundWindow() == window.hwnd ? "foreground" : "NOT foreground (Windows refused)");
+    win32_set_mouse_capture(&window, true);
     i64 pending_motion_since = 0;  // QPC of the oldest mouse report not yet shown on screen
     bool was_focused = !window.focused;
 

@@ -10,6 +10,8 @@ static Win32Window* g_window;  // the WndProc needs to reach the one window
 // Window (T-001)
 
 void win32_set_mouse_capture(Win32Window* w, bool capture) {
+    // Always tell the raw mouse thread, even if nothing changed here (it may have started later).
+    if (w->raw_mouse) InterlockedExchange(&w->raw_mouse->capture, capture ? 1 : 0);
     if (capture == w->mouse_captured) return;
     w->mouse_captured = capture;
     LOGI("input: mouse %s", capture ? "captured" : "released");
