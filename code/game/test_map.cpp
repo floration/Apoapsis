@@ -85,6 +85,8 @@ void test_map_build(TestMap* m, CollWorld* w) {
         add_box(m, V3(6, h * 0.5f, z), V3(0.15f, h * 0.5f, 0.15f), I, rgb, 0.0f);
     }
     add_box(m, V3(-10, 1.5f, -75), V3(0.25f, 1.5f, 55), I, V3(0.5f, 0.52f, 0.6f), 0.6f);
+    // Speed challenge: a goal gate at the end of the runway (gold par 17 s).
+    add_entity(m, ENT_GOAL, V3(0, 2.0f, -150), V3(0, 0, 1), 17.0f);
 
     // Step row (right): heights either side of step_height (green climbs, red blocks).
     const f32 steps[] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f};
@@ -357,6 +359,7 @@ static void planet_map_extras(TestMap* m, CollWorld* w) {
     add_entity(m, ENT_HAZARD, V3(-30, 2.8f, -62), V3(0, 1, 0));
     add_entity(m, ENT_HAZARD, V3(-36.8f, -1, -62), V3(-1, 0, 0));
     add_entity(m, ENT_HEALTHUP, V3(30.5f, 4, -20), V3(1, 0, 0));
+    add_entity(m, ENT_GOAL, V3(28, 6, -58) + normalize_or_zero(V3(1, 0.3f, -0.4f)) * 7.5f, normalize_or_zero(V3(1, 0.3f, -0.4f)), 30.0f);
     // Enemies: walkers patrolling planet A and the cube planet, a flyer between the planets.
     add_entity(m, ENT_WALKER, V3(0, -8, -34) + normalize_or_zero(V3(-0.5f, 0.8f, 0.2f)) * 10.6f, V3(0, 1, 0));
     add_entity(m, ENT_WALKER, V3(0, -8, -34) + normalize_or_zero(V3(0.3f, -0.2f, 0.9f)) * 10.6f, V3(0, 1, 0));
@@ -419,7 +422,7 @@ void map_build(u32 id, TestMap* map, CollWorld* world) {
 }
 
 const char* map_name(u32 id) {
-    return id == MAP_PLANETS ? "planetoids (M2)" : id == MAP_ORBIT ? "orbit (Blender level, M4)" : id == MAP_GARDEN ? "garden (World 1)" : "flat test map (M1)";
+    return id == MAP_PLANETS ? "planetoids (M2)" : id == MAP_ORBIT ? "orbit (Blender level, M4)" : id == MAP_GARDEN ? "garden (World 1)" : id == MAP_BOSSES ? "boss arenas (keys 1-6)" : "flat test map (M1)";
 }
 
 bool level_build(const u8* pak, u64 size, TestMap* m, CollWorld* w, char* why, u32 why_cap) {
