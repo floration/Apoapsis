@@ -19,11 +19,44 @@ build.bat release      :: optimised build
 build.bat debug game   :: rebuild only game.dll + shaders (hot reloads into a running game)
 build.bat release package  :: release build copied to dist\Apoapsis\ (the weekly build)
 build\debug\apoapsis.exe
+play.bat               :: runs whichever of debug / release was built last
 ```
 
 `build.bat` finds MSVC through `vswhere` and the Vulkan SDK through `%VULKAN_SDK%` (or the newest `C:\VulkanSDK\*`), so it works from a plain command prompt.
 
 Every build also runs the headless test suite (`apoapsis.exe --test`), and every normal launch runs the same suite on a background thread while you play, with the result shown in the top-left overlay and in `logs\apoapsis.log`.
+
+## Controls (M0 test scene)
+
+| Input | Action |
+| --- | --- |
+| Click in the window | capture the mouse (Esc releases it) |
+| Mouse / right stick | look |
+| WASD / left stick | fly |
+| Space, Ctrl / triggers | up, down |
+| Shift / left stick click | fly faster |
+| F11 or Alt+Enter | borderless fullscreen |
+| F2 | tearing (ULTRA pacing) / tearless (LATENT SYNC); both uncapped, also `tearless` in `tuning/engine.cfg` |
+| F5, F6 | pause the simulation, step one tick (1 ms) |
+| F8 | load test: adds 60 ms per frame to show the tick loop never spirals |
+
+The simulation runs fixed 1 ms ticks (1000 Hz). `tuning/engine.cfg` sets the rate and how much simulated time one slow frame may catch up (50 ms); both apply live.
+
+## Latency
+
+The frame loop follows the ideas in the owner's Quark latency report: the CPU waits for the GPU *before* reading input (never after), the mouse is summed by a TIME_CRITICAL raw-input thread, and the camera aim is latched from the newest mouse counts right before the view is recorded (so look is not held back by the 128 Hz tick or by interpolation). There are two present modes, both immediate flips with 3 swapchain images and the queue depth decided by the pacer: TEARING runs ULTRA pacing (input read scheduled so the frame reaches the GPU just as it goes idle, with a learnt safety margin), and TEARLESS runs LATENT SYNC (input read one learnt lead before the next vertical blank, read from `D3DKMTGetScanLine`, and the finished frame flipped inside the blank). The process runs ABOVE_NORMAL and the game thread HIGHEST while focused. The perf lines in the log report how old the oldest new mouse report was when the aim was latched.
+
+## Logs
+
+Every launch writes `logs\session_<date>_<time>.log` and a copy at `logs\latest.log` (the newest 30 sessions are kept). A session log has the build and commit, OS, CPU, RAM, displays and GPU; the test results; every Vulkan validation message; every key and mouse-button press, focus, resize, fullscreen and hotkey change; hot reloads; a performance summary every 5 seconds (fps, frame-time min/avg/max, hitches, ticks, dropped ticks, present mode, GPU memory); a gameplay snapshot every 5 seconds; and the shutdown summary. If the game crashes, the log ends with a symbolised call stack and a `.dmp` minidump is written next to it (`apoapsis.exe --crash-test` checks this). `apoapsis.exe --test` writes `logs\headless_tests.log`.
+
+## Hot reload
+
+While the game runs:
+
+- Save any file in `tuning/` and it applies within a quarter second.
+- `build.bat debug game` rebuilds `game.dll` and the shaders; the game swaps the DLL in and keeps its state (the tick counter and camera carry on).
+- `build.bat debug shaders` rebuilds only the SPIR-V; pipelines are rebuilt live, and a shader that fails to compile leaves the old one running.
 
 ## Layout
 
