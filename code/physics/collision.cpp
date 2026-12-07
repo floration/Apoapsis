@@ -27,6 +27,7 @@ void coll_clear(CollWorld* w) {
     w->count = 0;
     w->dropped = 0;
     w->current_body = -1;
+    w->current_flags = 0;
     w->bvh_built = false;
     w->bvh_node_count = 0;
     w->dyn_count = 0;
@@ -48,6 +49,7 @@ bool coll_add_tri(CollWorld* w, vec3 a, vec3 b, vec3 c) {
     t->lo = vmin(a, vmin(b, c));
     t->hi = vmax(a, vmax(b, c));
     t->body = w->current_body;
+    t->flags = w->current_flags;
     w->bvh_built = false;  // stale until rebuilt
     return true;
 }

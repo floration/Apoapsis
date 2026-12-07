@@ -6,6 +6,7 @@
 
 #include "game/entities.cpp"
 #include "game/enemies.cpp"
+#include "game/powerups.cpp"
 #include "game/bosses.cpp"
 #include "game/trials.cpp"
 #include "game/player_move.cpp"
@@ -69,6 +70,7 @@ static MoveTuning test_tuning() {
     m.wall_jump_out = 7.0f;
     m.wall_jump_up = 8.0f;
     m.mantle_reach = 0.6f;
+    m.power = power_default_tuning();
     return m;
 }
 
@@ -1458,7 +1460,19 @@ static void test_trials(TestContext* t) {
     memcpy(gbuf + sizeof(GhostHeader), gh.samples, 100 * sizeof(GhostSample));
     TEST_CHECK(t, ghost_load(&gl, gbuf, sizeof(gbuf)) && gl.h.count == 100 && gl.samples[42].pos.x == 42.0f);
 }
+#include "game/powerups_tests.cpp"
+
 static const TestCase g_game_tests[] = {
+    {"power.pickup", test_power_pickup},
+    {"power.blast", test_power_blast},
+    {"power.grapple", test_power_grapple},
+    {"power.skates", test_power_skates},
+    {"power.coil", test_power_coil},
+    {"power.hover", test_power_hover},
+    {"power.phase", test_power_phase},
+    {"power.shell", test_power_shell},
+    {"power.overdrive", test_power_overdrive},
+    {"power.replay", test_power_replay},
     {"game.trials", test_trials},
     {"game.bosses", test_bosses},
     {"game.enemies", test_enemies},

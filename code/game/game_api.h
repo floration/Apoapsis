@@ -87,6 +87,8 @@ enum SoundId : u32 {
     SOUND_BEACON,   // short beeps twice a second, for judging direction
     SOUND_WIND,     // filtered noise loop; louder and brighter with speed
     SOUND_SLIDE,    // scraping noise loop while sliding
+    SOUND_HOVER,    // Hover Pack thrust: hiss with a low buzz
+    SOUND_ROLL,     // Shell Roll: rolling rumble
     // One-shots: played once from the start, kept alive to the end even after the emitter is gone.
     SOUND_JUMP,
     SOUND_LAND,
@@ -97,6 +99,11 @@ enum SoundId : u32 {
     SOUND_HURT,
     SOUND_LAUNCH,
     SOUND_CHECKPOINT,
+    SOUND_FIRE,     // Blast Launcher: rocket leaves
+    SOUND_BLAST,    // explosion
+    SOUND_GRAPPLE,  // grapple hooks on (a zip and a clack)
+    SOUND_POWERUP,  // powerup equipped (pitch < 1: one ran out)
+    SOUND_BOUNCE,   // springy boing (shell bounce, coil jump)
     SOUND_COUNT,
 };
 #define SOUND_FIRST_ONESHOT SOUND_JUMP

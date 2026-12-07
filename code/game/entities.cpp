@@ -84,8 +84,11 @@ void gameplay_step(GameplayState* g, PlayerState* p, const MoveTuning* m, f32 dt
                     g->events |= EV_LAUNCH;
                 }
                 break;
+            case ENT_POWERUP:
+                power_give(g, (u32)e->value, m);  // the pickup stays: come back for it after losing it
+                break;
             case ENT_HAZARD:
-                if (g->invulnerable <= 0.0f) {
+                if (g->invulnerable <= 0.0f && !power_hazard_immune(&g->power)) {
                     g->invulnerable = 1.0f;
                     g->events |= EV_HURT;
                     vec3 away = normalize_or(reject_from(p->pos - e->pos, p->up), V3(0, 0, 0));

@@ -20,6 +20,7 @@ enum MapKind : u32 {
 struct MapBox {
     u32 mesh;    // MESH_CUBE (half = half extents), MESH_SPHERE / MESH_TORUS (half.x = radius)
     i32 kin;     // moving platform index (pose from TestMap::kin), -1 if static
+    u32 coll_flags;  // CollFlag bits of its triangles (phase wall, water)
     vec3 center, half;
     quat rot;
     vec4 color;  // linear RGB; a = checker strength in the shader

@@ -54,7 +54,7 @@ static bool walker_move(const SimWorld* w, Entity* e, vec3 up, f32 dt) {
 }
 
 static void hurt_player(GameplayState* g, PlayerState* p, vec3 from) {
-    if (g->invulnerable > 0.0f) return;
+    if (g->invulnerable > 0.0f || power_hazard_immune(&g->power)) return;
     g->invulnerable = 1.0f;
     g->events |= EV_HURT;
     vec3 away = normalize_or(reject_from(p->pos - from, p->up), V3(0, 0, 0));
@@ -147,14 +147,24 @@ void enemies_step(GameplayState* g, PlayerState* p, const MoveTuning* m, const S
             g->events |= EV_STUN;
             continue;
         }
+        // Blast Launcher explosions defeat enemies inside the blast (game/powerups.cpp).
+        bool blasted = false;
+        for (u32 b = 0; b < g->power.blast_count && !blasted; ++b)
+            blasted = length(e->pos - g->power.blasts[b].pos) <= g->power.blasts[b].radius + e->radius;
+        if (blasted) {
+            defeat_enemy(g, p, i, false);
+            continue;
+        }
         if (pound_landed && dist <= e->radius + POUND_REACH) {
             defeat_enemy(g, p, i, false);
             continue;
         }
         if (dist > e->radius) continue;
         bool above = dot(p->pos - e->pos, up) > e->radius * 0.3f && dot(p->vel, up) < 1.0f;
-        if (above || e->state == ENEMY_STUNNED || (p->flags & PF_POUND)) {
-            defeat_enemy(g, p, i, true);
+        // Overdrive and a fast Shell Roll plough through enemies.
+        bool ram = g->power.kind == POWER_OVERDRIVE || (g->power.rolling && length(p->vel) > 8.0f);
+        if (above || ram || e->state == ENEMY_STUNNED || (p->flags & PF_POUND)) {
+            defeat_enemy(g, p, i, above || !ram);
         } else {
             hurt_player(g, p, e->pos);
         }
