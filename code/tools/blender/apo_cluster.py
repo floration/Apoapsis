@@ -237,6 +237,27 @@ def build(L, spec, seed=1):
             hp_, _ = surface_toward(b, c + Vector((math.cos(t), math.sin(t), -0.2)) * 100, height=0.7)
             L.rock(f"HazardRock{i}_{h}", hp_, 0.8, hazard_mat)["apo_collide"] = 0
             L.ent(f"Hazard{i}_{h}", "hazard", hp_)
+        # Powerups (handoff "Powerups"): pickups on the surface, clear of pads and field overlaps.
+        for k, kind in enumerate(b.get("powerups", [])):
+            prev_c = Vector(bodies[i - 1]["center"]) if i > 0 else c + Vector((0, -50, 0))
+            toward = c + (c - prev_c).normalized().cross(UP) * (1 if k % 2 == 0 else -1) * 100 + UP * 40
+            pp_, _ = clear_spot(b, toward, 0.0, 1.2)
+            L.ent(f"Power{i}_{k}_{kind}", "powerup", pp_, apo_power=kind)
+        # Grapple anchors bridging the gap from the previous body: swing across instead of launching.
+        if b.get("anchor_bridge") and i > 0:
+            prev = bodies[i - 1]
+            a0 = Vector(prev["center"])
+            for k in (1, 2, 3):
+                pt = a0.lerp(c, k / 4.0) + UP * (6.0 + 2.0 * (k == 2))
+                L.ent(f"Anchor{i}_{k}", "anchor", pt)
+                bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=1, radius=0.6, location=pt)
+                L.finish(bpy.context.object, f"AnchorOrb{i}_{k}", L.mat("Anchor", (0.95, 0.85, 0.30), 0.1), collide=False)
+        for k in range(b.get("anchors", 0)):  # anchors circling above the body
+            t = 2 * math.pi * k / max(1, b.get("anchors", 0))
+            pt, _ = surface_toward(b, c + Vector((math.cos(t), math.sin(t), 0.6)) * 100, height=7.0)
+            L.ent(f"AnchorRing{i}_{k}", "anchor", pt)
+            bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=1, radius=0.6, location=pt)
+            L.finish(bpy.context.object, f"AnchorRingOrb{i}_{k}", L.mat("Anchor", (0.95, 0.85, 0.30), 0.1), collide=False)
         if b.get("extra"):
             b["extra"](L, b, mats)
     # Cores.

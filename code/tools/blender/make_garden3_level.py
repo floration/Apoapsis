@@ -61,4 +61,7 @@ L.pad_on_sphere("PadPollenHome", POLLEN, PLR, HEART, [HEART], lift_deg=10)
 goal = L.ent("Goal", "goal", L.surface(POLLEN, PLR, 90, 0, 1.6)[0], apo_gold=30.0)
 L.orient(goal, Vector((1, 0, 0)))
 
+# Overdrive before the long run down the stem.
+L.ent("PowerOverdriveHeart", "powerup", Vector((0, -2.5, -HR + 0.4 - 1.2)) * 0 + L.surface(HEART, HR, -55, 90, 1.2)[0], apo_power="overdrive")
+
 L.export()
