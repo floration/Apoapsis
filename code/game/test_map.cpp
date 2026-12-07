@@ -296,9 +296,9 @@ static void planet_map_extras(TestMap* m, CollWorld* w) {
     // field pulls you toward the pipe, so you can run along it (and around it).
     // The rail beats the planets near it (priority 1), so within its reach the pipe is down.
     const vec3 rail[] = {V3(-30, -4, -69), V3(-34, -2, -77), V3(-40, 0, -84), V3(-46, 2, -89), V3(-50, 3, -92)};
-    GravityField* f = gravity_add_spline(g, rail, ARRAY_COUNT(rail), 5, 25, 1);
+    GravityField* f = gravity_add_spline(g, rail, ARRAY_COUNT(rail), 6, 25, 1);
     if (f) {
-        f->blend = 1;
+        f->blend = 4;  // full pull only within 2 m of the axis (the pipe surface is at 1 m)
         const u32 N = 32;
         vec3 prev = gravity_spline_point(g, f, 0.0f);
         for (u32 i = 1; i <= N; ++i) {

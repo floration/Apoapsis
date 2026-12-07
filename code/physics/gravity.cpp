@@ -132,39 +132,63 @@ static bool field_eval(const GravityWorld* w, const GravityField* f, vec3 p, vec
     return false;
 }
 
+// Fields are layered by priority, highest first. Each layer's fields blend by weight, and the
+// layer covers what is below it in proportion to how deep the point is inside it (0 at its
+// boundary, 1 once `blend` metres in). So a higher-priority field (a rail, a platform volume)
+// fades in over its blend width instead of snapping gravity around the moment you cross its
+// edge, and gravity also fades out into the void at the edge of the last field.
 GravitySample gravity_sample(const GravityWorld* w, vec3 p) {
     GravitySample out = {};
     out.field = -1;
     out.in_void = true;
-    i32 best_priority = 0;
-    bool any = false;
-    // Highest priority among the fields containing p.
+    vec3 dirs[GRAVITY_MAX_FIELDS];
+    f32 weights[GRAVITY_MAX_FIELDS];
+    bool inside[GRAVITY_MAX_FIELDS];
     for (u32 i = 0; i < w->count; ++i) {
-        vec3 dir;
         f32 depth;
-        if (!field_eval(w, &w->fields[i], p, &dir, &depth) || depth < 0.0f) continue;
-        if (!any || w->fields[i].priority > best_priority) best_priority = w->fields[i].priority;
-        any = true;
-    }
-    if (!any) return out;
-    vec3 sum = V3(0, 0, 0);
-    f32 total = 0.0f, strongest = -1.0f;
-    for (u32 i = 0; i < w->count; ++i) {
         const GravityField* f = &w->fields[i];
-        if (f->priority != best_priority) continue;
-        vec3 dir;
-        f32 depth;
-        if (!field_eval(w, f, p, &dir, &depth) || depth < 0.0f) continue;
-        f32 weight = f->blend > 0.0f ? clampf(depth / f->blend, 0.0f, 1.0f) : 1.0f;
-        weight = maxf(weight, 1e-4f);  // on the boundary it still counts
-        sum += dir * (f->strength * weight);
-        total += weight;
-        if (weight > strongest) {
-            strongest = weight;
-            out.field = (i32)i;
-        }
+        inside[i] = field_eval(w, f, p, &dirs[i], &depth) && depth >= 0.0f;
+        weights[i] = inside[i] ? (f->blend > 0.0f ? clampf(depth / f->blend, 0.0f, 1.0f) : 1.0f) : 0.0f;
+        if (inside[i]) out.in_void = false;
     }
-    out.g = sum / total;
-    out.in_void = false;
+    if (out.in_void) return out;
+    vec3 total = V3(0, 0, 0);
+    f32 remaining = 1.0f, best_share = -1.0f;
+    bool done[GRAVITY_MAX_FIELDS] = {};
+    for (;;) {
+        // Next priority layer down among the fields containing p.
+        bool any = false;
+        i32 level = 0;
+        for (u32 i = 0; i < w->count; ++i)
+            if (inside[i] && !done[i] && (!any || w->fields[i].priority > level)) {
+                level = w->fields[i].priority;
+                any = true;
+            }
+        if (!any || remaining <= 1e-6f) break;
+        vec3 sum = V3(0, 0, 0);
+        f32 wsum = 0.0f, cover = 0.0f;
+        for (u32 i = 0; i < w->count; ++i) {
+            if (!inside[i] || done[i] || w->fields[i].priority != level) continue;
+            done[i] = true;
+            f32 wt = maxf(weights[i], 1e-4f);
+            sum += dirs[i] * (w->fields[i].strength * wt);
+            wsum += wt;
+            cover = maxf(cover, weights[i]);
+            f32 share = remaining * weights[i];
+            if (share > best_share) {
+                best_share = share;
+                out.field = (i32)i;
+            }
+        }
+        // The lowest layer takes whatever is left, so the deep inside of a field is never weakened.
+        bool lowest = true;
+        for (u32 i = 0; i < w->count; ++i)
+            if (inside[i] && !done[i]) lowest = false;
+        f32 take = lowest ? remaining * maxf(cover, 1e-4f) : remaining * cover;
+        if (lowest && cover >= 1.0f) take = remaining;
+        total += (sum / wsum) * take;
+        remaining -= take;
+    }
+    out.g = total;
     return out;
 }

@@ -714,6 +714,7 @@ static void test_gravity_fields(TestContext* t) {
     TEST_NEAR(t, s.g.x, 0.0, 1e-3);  // halfway: equal and opposite
     GravityField* d = gravity_add(&gw, GRAV_DIRECTIONAL, V3(8, 0, 0), 0, 30, 5);
     d->half = V3(1, 1, 1);
+    d->blend = 0;  // hard edge: fully overrides
     s = gravity_sample(&gw, V3(8, 0, 0));
     TEST_NEAR(t, s.g.y, -30.0, 1e-4);
     TEST_CHECK(t, s.field == 2);
@@ -768,7 +769,7 @@ static void test_planet_walk(TestContext* t) {
     TEST_CHECK(t, air < 20);
     TEST_CHECK(t, worst < 0.05f);
     TEST_CHECK(t, closest < 1.0f);  // came back around
-    TEST_CHECK(t, dot(s.body_up, s.up) > 0.999f);
+    TEST_CHECK(t, dot(s.body_up, s.up) > 0.99f);  // the eased slew trails a turning up by ~rate/k
     TEST_CHECK(t, !penetrating(&s, &m, &g_tw));
 }
 
