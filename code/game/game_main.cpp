@@ -7,6 +7,7 @@
 #include "core/core_cfg.cpp"
 #include "core/core_log.cpp"
 #include "game/entities.cpp"
+#include "game/enemies.cpp"
 #include "game/player_move.cpp"
 #include "game/replay.cpp"
 #include "game/test_map.cpp"
@@ -607,6 +608,11 @@ static void movement_sound_events(GameState* s, f32 dt, f32 vup_before, bool gro
         banner("CHECKPOINT");
     }
     if (ev & EV_LAUNCH) queue_sound(s, SOUND_LAUNCH, p.pos, 0.6f, 1.0f);
+    if (ev & EV_STOMP) {
+        queue_sound(s, SOUND_LAND, p.pos, 0.8f, 1.5f);
+        queue_sound(s, SOUND_PICKUP, head, 0.3f, 0.7f);
+    }
+    if (ev & EV_STUN) queue_sound(s, SOUND_HURT, head, 0.35f, 1.9f);
     if (ev & EV_HURT) {
         queue_sound(s, SOUND_HURT, head, 0.6f, 1.0f);
         banner("OUCH");
@@ -1053,6 +1059,34 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
                     d->mesh = MESH_TORUS;
                     d->model = mat4_trs(en.pos, up_rot * quat_axis_angle(V3(0, 1, 0), t * 2.0f), V3(1.2f, 1.2f, 1.2f));
                     d->color = V4(0.4f, 1.4f, 2.0f, 0);
+                    break;
+                }
+                case ENT_WALKER:
+                case ENT_FLYER: {
+                    bool stunned = en.state == ENEMY_STUNNED;
+                    bool walker = en.type == ENT_WALKER;
+                    vec3 heading = normalize_or(reject_from(en.vel, en.dir), quat_rotate(up_rot, V3(0, 0, 1)));
+                    f32 squash = stunned ? 0.6f : 1.0f + 0.08f * std::sin(t * 9.0f + (f32)i);
+                    vec3 body = en.pos + (walker ? en.dir * 0.0f : V3(0, 0, 0));
+                    d->mesh = MESH_SPHERE;
+                    d->model = mat4_trs(body, up_rot, V3(en.radius, en.radius * squash, en.radius));
+                    d->color = stunned ? V4(0.5f, 0.5f, 0.55f, 0) : (walker ? V4(0.75f, 0.3f, 0.9f, 0) : V4(0.2f, 0.85f, 0.8f, 0));
+                    // Eyes, looking where it goes (they glow so enemies read at a distance).
+                    vec3 side = normalize_or_zero(cross(en.dir, heading));
+                    for (i32 k = -1; k <= 1; k += 2) {
+                        if (out->mesh_count >= RENDER_MAX_MESHES) break;
+                        DrawMesh* eye = &out->meshes[out->mesh_count++];
+                        eye->mesh = MESH_SPHERE;
+                        vec3 at = body + heading * (en.radius * 0.8f) + side * (0.22f * (f32)k) + en.dir * (en.radius * 0.25f);
+                        eye->model = mat4_trs(at, quat_identity(), V3(0.1f, 0.1f, 0.1f));
+                        eye->color = stunned ? V4(0.3f, 0.3f, 0.3f, 0) : V4(2.0f, 1.8f, 1.2f, 0);
+                    }
+                    if (!walker && out->mesh_count < RENDER_MAX_MESHES) {
+                        DrawMesh* ring = &out->meshes[out->mesh_count++];
+                        ring->mesh = MESH_TORUS;
+                        ring->model = mat4_trs(body, up_rot * quat_axis_angle(V3(0, 1, 0), t * 4.0f), V3(0.8f, 0.8f, 0.8f));
+                        ring->color = V4(0.3f, 1.4f, 1.3f, 0);
+                    }
                     break;
                 }
                 default: out->mesh_count -= 1; break;
