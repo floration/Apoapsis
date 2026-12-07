@@ -36,7 +36,7 @@ Every build also runs the headless test suite (`apoapsis.exe --test`), and every
 | Space, Ctrl / triggers | up, down |
 | Shift / left stick click | fly faster |
 | F11 or Alt+Enter | borderless fullscreen |
-| F2 | cycle present mode: IMMEDIATE (default, uncapped, lowest latency, may tear) / FIFO (vsync) / MAILBOX |
+| F2 | tearing (ULTRA pacing) / tearless (LATENT SYNC); both uncapped, also `tearless` in `tuning/engine.cfg` |
 | F5, F6 | pause the simulation, step one tick (1 ms) |
 | F8 | load test: adds 60 ms per frame to show the tick loop never spirals |
 
