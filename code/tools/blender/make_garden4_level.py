@@ -72,4 +72,7 @@ L.ent("CoreHalo", "core", CROWN + Vector((-HALO_R, 0, -HALO_T - 1.6)))
 goal = L.ent("Goal", "goal", L.surface(CROWN, CR, 70, -90, 1.6)[0], apo_gold=45.0)
 L.orient(goal, Vector((1, 0, 0)))
 
+# Blast Launcher (World 1's powerup): rocket-jump up the summit stump, and the World 1 boss next.
+L.ent("PowerBlastCrown", "powerup", L.surface(CROWN, CR, 35, -60, 1.2)[0], apo_power="blast")
+
 L.export()
