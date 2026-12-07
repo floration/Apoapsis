@@ -59,6 +59,8 @@ Levels are made in Blender and exported as glTF binary (`.glb`) into `assets_src
 - `code/tools/blender/make_orbit_level.py` builds the test level "orbit" and shows all of the above: `blender -b --factory-startup --python code/tools/blender/make_orbit_level.py -- assets_src/levels/orbit.glb`
 - `code/tools/blender/make_garden_level.py` builds World 1's first level, "Garden" (`garden.glb`), which the game starts in. M cycles flat -> planetoids -> orbit -> garden.
 
+- `build\release\level_sim.exe assets\levels\<name>.pak` flies every launch pad with the game's own movement code and reports where each one lands (or that it respawns, keeps flying, or lands back on the pad). `level_sim.exe <pak> tune <pad entity> <target field>` searches for a robust launch (still lands at +/-2 m/s) whose flight is closest to 2.2 s. Garden's pads are tuned this way (`PAD_TUNING` in `make_garden_level.py`).
+
 ## Live level editing (play_live.bat)
 
 `play_live.bat` starts the game with `--live`: once a second it saves a screenshot of the game's own

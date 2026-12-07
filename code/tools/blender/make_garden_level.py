@@ -209,5 +209,22 @@ orient(e, ((Vector(MEADOW) - ring_top).normalized() + UP * 0.3).normalized())
 bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=1.4, depth=0.3, location=ring_top)
 finish(bpy.context.object, "PadVineHomeDisc", pad_mat)
 
+# Launch tuning from the game's own movement code (build/release/level_sim.exe <pak> tune <pad> <field>):
+# each pad gets the robust launch (+/-2 m/s still lands) whose flight is closest to 2.2 s. Directions
+# are in game coordinates (Y up). Re-run the tuner after moving a pad or a planet.
+PAD_TUNING = {
+    "PadToPond": (39.0, (0.000, 0.054, -0.999)),
+    "PadPondHome": (25.0, (0.000, -0.504, 0.864)),
+    "PadToOrchard": (40.0, (0.964, -0.017, -0.265)),
+    "PadOrchardHome": (34.0, (-0.793, 0.127, 0.596)),
+    "PadToVine": (43.0, (-0.759, 0.079, 0.647)),
+    "PadVineHome": (33.0, (0.552, 0.317, -0.771)),
+}
+for name, (speed, d) in PAD_TUNING.items():
+    e = bpy.data.objects[name]
+    e["apo_speed"] = speed
+    e.rotation_mode = "QUATERNION"
+    e.rotation_quaternion = UP.rotation_difference(Vector((d[0], -d[2], d[1])))
+
 bpy.ops.export_scene.gltf(filepath=out_path, export_format="GLB", export_extras=True, export_yup=True, export_apply=True)
 print("exported", out_path)
