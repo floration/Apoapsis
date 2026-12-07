@@ -68,6 +68,9 @@ set GLSLFLAGS=-O
 :flags_done
 
 echo [build] %CONFIG% %TARGET%  (Vulkan SDK %VULKAN_SDK%)
+rem Definition of Done: only project, C++ standard, Windows SDK and Vulkan headers.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\code\tools\check_includes.ps1" "%ROOT%\code"
+if errorlevel 1 echo [build] WARNING: the include rule is broken, see above
 if /I "%TARGET%"=="test" goto test
 if /I "%TARGET%"=="exe" goto exe
 if /I "%TARGET%"=="assets" goto assets
@@ -109,6 +112,7 @@ if errorlevel 1 goto failed
 if not exist "%ROOT%\assets\levels" mkdir "%ROOT%\assets\levels"
 "%OUT%\bake.exe" "%ROOT%\assets_src\levels" "%ROOT%\assets\levels"
 if errorlevel 1 echo [build] WARNING: the baker reported problems, see above
+copy /Y "%ROOT%\assets_src\levels\levels.txt" "%ROOT%\assets\levels\levels.txt" >nul
 cl %CFLAGS% "%ROOT%\code\tools\level_sim_main.cpp" /Fe"%OUT%\level_sim.exe" /Fo"%OUT%\level_sim.obj" /Fd"%OUT%\level_sim_cl.pdb" /link %LFLAGS% /SUBSYSTEM:CONSOLE /PDB:"%OUT%\level_sim.pdb" user32.lib
 if errorlevel 1 goto failed
 if /I "%TARGET%"=="assets" goto done

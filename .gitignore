@@ -28,3 +28,4 @@ desktop.ini
 
 # Live level editing (play_live.bat): screenshots, pose, history
 /live/
+__pycache__/
