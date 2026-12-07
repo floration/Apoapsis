@@ -118,6 +118,49 @@ static Flight fly(const Entity& pad, vec3 vel, const MoveTuning& m, const Gravit
     return f;
 }
 
+struct Tuned {
+    bool ok;
+    f32 speed, lift, time;
+    vec3 dir;
+};
+
+// Searches launch speed and lift (how much of the pad's "up" is added to the aim at `aim`) for
+// the flight closest to `want` seconds that lands in one of the `targets` fields (bit mask) and
+// still lands there at +/-2 m/s.
+static Tuned tune_pad(const Entity& pad, vec3 aim, u32 targets, f32 want, const MoveTuning& m,
+                      const GravityWorld* grav) {
+    vec3 up = normalize_or(-gravity_at(pad.pos, &m, grav).g, V3(0, 1, 0));
+    vec3 to = normalize_or(aim - pad.pos, up);
+    Tuned best = {};
+    best.time = 1e9f;
+    for (f32 lift = 0.0f; lift <= 1.61f; lift += 0.1f) {
+        vec3 dir = normalize_or(to + up * lift, up);
+        if (dot(dir, up) < 0.05f) continue;  // must leave the surface
+        for (f32 v = 16.0f; v <= 45.0f; v += 1.0f) {
+            bool good = true;
+            f32 t_mid = 0;
+            for (int k = -1; k <= 1 && good; ++k) {
+                Flight f = fly(pad, dir * (v + 2.0f * k), m, grav, 8.0f);
+                good = f.landed && f.field >= 0 && f.field < 32 && (targets >> f.field & 1u) && f.void_time < 0.5f;
+                if (k == 0) t_mid = f.time;
+            }
+            if (good && absf(t_mid - want) < absf(best.time - want)) best = {true, v, lift, t_mid, dir};
+        }
+    }
+    return best;
+}
+
+// Index of the gravity field whose centre is nearest `p`.
+static i32 nearest_field(const GravityWorld* grav, vec3 p) {
+    i32 best = -1;
+    f32 d = 1e30f;
+    for (u32 i = 0; grav && i < grav->count; ++i) {
+        f32 di = length(grav->fields[i].center - p);
+        if (di < d) d = di, best = (i32)i;
+    }
+    return best;
+}
+
 int main(int argc, char** argv) {
     log_set_sink(stdout_sink);
     core_set_assert_handler(assert_handler);
@@ -180,39 +223,93 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc > 4 && strcmp(argv[2], "tune") == 0) {
-        // level_sim.exe <pak> tune <entity index> <target field>: searches launch speed and lift
-        // (how much of the pad's "up" is added to the aim at the target field's centre) for the
-        // flight closest to [seconds] (default 2.2 s: a readable arc, not a cannon shot) that lands in
-        // the target field and still lands there at +/-2 m/s.
+        // level_sim.exe <pak> tune <entity index> <field[,field]> [seconds]: see tune_pad. Several
+        // fields make one target (a body made of more than one field); the aim is their average centre.
         u32 idx = (u32)atoi(argv[3]);
-        i32 target = atoi(argv[4]);
-        f32 want = argc > 5 ? (f32)atof(argv[5]) : 2.2f;
-        const Entity& pad = g_map.entity_defs[idx];
-        vec3 up = normalize_or(-gravity_at(pad.pos, &m, grav).g, V3(0, 1, 0));
-        vec3 to = normalize_or(grav->fields[target].center - pad.pos, up);
-        f32 best_t = 1e9f, best_v = 0, best_lift = 0;
-        vec3 best_dir = {};
-        for (f32 lift = 0.0f; lift <= 1.61f; lift += 0.1f) {
-            vec3 dir = normalize_or(to + up * lift, up);
-            if (dot(dir, up) < 0.05f) continue;  // must leave the surface
-            for (f32 v = 16.0f; v <= 45.0f; v += 1.0f) {
-                bool good = true;
-                f32 t_mid = 0;
-                for (int k = -1; k <= 1 && good; ++k) {
-                    Flight f = fly(pad, dir * (v + 2.0f * k), m, grav, 8.0f);
-                    good = f.landed && f.field == target && f.void_time < 0.5f;
-                    if (k == 0) t_mid = f.time;
-                }
-                if (good && absf(t_mid - want) < absf(best_t - want)) best_t = t_mid, best_v = v, best_lift = lift, best_dir = dir;
+        u32 targets = 0, aim_n = 0;
+        vec3 aim = {};
+        for (const char* c = argv[4]; *c;) {
+            i32 fi = atoi(c);
+            if (fi >= 0 && fi < 32 && grav && (u32)fi < grav->count) {
+                targets |= 1u << fi;
+                aim += grav->fields[fi].center;
+                aim_n += 1;
             }
+            while (*c && *c != ',') ++c;
+            if (*c == ',') ++c;
         }
-        if (best_v == 0) {
-            printf("tune pad %u -> field %d: NO ROBUST LAUNCH FOUND\n", idx, target);
+        f32 want = argc > 5 ? (f32)atof(argv[5]) : 2.2f;
+        Tuned t = tune_pad(g_map.entity_defs[idx], aim * (1.0f / (f32)(aim_n ? aim_n : 1)), targets, want, m, grav);
+        if (!t.ok) {
+            printf("tune pad %u -> %s: NO ROBUST LAUNCH FOUND\n", idx, argv[4]);
             return 1;
         }
-        printf("tune pad %u -> field %d: speed %.0f lift %.1f dir %.3f %.3f %.3f flight %.2f s\n", idx, target, best_v,
-               best_lift, best_dir.x, best_dir.y, best_dir.z, best_t);
+        printf("tune pad %u -> %s: speed %.0f lift %.1f dir %.3f %.3f %.3f flight %.2f s\n", idx, argv[4], t.speed, t.lift,
+               t.dir.x, t.dir.y, t.dir.z, t.time);
         return 0;
+    }
+    if (argc > 4 && strcmp(argv[2], "autotune") == 0) {
+        // level_sim.exe <pak> autotune <pads.txt> <out.txt>: pads.txt has one line per pad,
+        //   <name> <pad x y z> <target x y z> [<target2 x y z> ...]   (game coordinates)
+        // naming each pad by its position and its target body by the centre(s) of its gravity
+        // field(s). Writes "<name> <speed> <dx dy dz>" per pad (or "<name> FAILED") to out.txt.
+        FILE* in = fopen(argv[3], "rb");
+        FILE* out = fopen(argv[4], "wb");
+        if (!in || !out) {
+            printf("cannot open %s or %s\n", argv[3], argv[4]);
+            return 2;
+        }
+        char line[512];
+        u32 failed = 0;
+        while (fgets(line, sizeof(line), in)) {
+            char name[64];
+            f32 v[30];
+            int consumed = 0;
+            if (sscanf(line, "%63s%n", name, &consumed) != 1 || name[0] == '#') continue;
+            const char* c = line + consumed;
+            u32 n = 0;
+            while (n < 30) {
+                int used = 0;
+                if (sscanf(c, "%f%n", &v[n], &used) != 1) break;
+                c += used;
+                n += 1;
+            }
+            if (n < 6) continue;
+            vec3 pos = V3(v[0], v[1], v[2]);
+            i32 pad_idx = -1;
+            f32 pd = 1e30f;
+            for (u32 e = 0; e < g_map.entity_count; ++e) {
+                if (g_map.entity_defs[e].type != ENT_LAUNCHPAD) continue;
+                f32 d = length(g_map.entity_defs[e].pos - pos);
+                if (d < pd) pd = d, pad_idx = (i32)e;
+            }
+            u32 targets = 0;
+            vec3 aim = {};
+            u32 aim_n = 0;
+            for (u32 k = 3; k + 2 < n; k += 3) {
+                vec3 t = V3(v[k], v[k + 1], v[k + 2]);
+                i32 fi = nearest_field(grav, t);
+                if (fi >= 0 && fi < 32) targets |= 1u << fi;
+                for (u32 j = 0; grav && j < grav->count && j < 32; ++j)  // fields sharing that centre (a shell's inner and outer)
+                    if (fi >= 0 && length(grav->fields[j].center - grav->fields[fi].center) < 0.5f) targets |= 1u << j;
+                aim += t;
+                aim_n += 1;
+            }
+            Tuned t = {};
+            if (pad_idx >= 0 && pd < 1.0f && targets)
+                t = tune_pad(g_map.entity_defs[pad_idx], aim * (1.0f / (f32)aim_n), targets, 2.2f, m, grav);
+            if (t.ok) {
+                fprintf(out, "%s %.0f %.4f %.4f %.4f\n", name, t.speed, t.dir.x, t.dir.y, t.dir.z);
+                printf("autotune %s: speed %.0f lift %.1f flight %.2f s\n", name, t.speed, t.lift, t.time);
+            } else {
+                fprintf(out, "%s FAILED\n", name);
+                printf("autotune %s: NO ROBUST LAUNCH FOUND%s\n", name, pad_idx < 0 || pd >= 1.0f ? " (pad not found)" : "");
+                failed += 1;
+            }
+        }
+        fclose(in);
+        fclose(out);
+        return failed ? 1 : 0;
     }
 
     f32 seconds = argc > 2 ? (f32)atof(argv[2]) : 12.0f;

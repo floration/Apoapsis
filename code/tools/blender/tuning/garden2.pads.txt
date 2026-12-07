@@ -1,0 +1,4 @@
+# <pad> <pad x y z> <target centre x y z>... in game coordinates (written by apo_level.py)
+PadTrunkPod -6.000 0.000 -5.050 0.000 8.000 -36.000
+PadPodBranch 9.767 10.298 -35.425 34.000 16.000 -34.000
+PadBranchHome 31.532 8.686 -26.949 1.000 0.000 -0.000
