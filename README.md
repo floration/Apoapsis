@@ -34,8 +34,9 @@ Every build also runs the headless test suite (`apoapsis.exe --test`), and every
 | WASD / left stick | move |
 | Space, mouse wheel / A | jump (the wheel is for bunny hopping) |
 | Ctrl or C / B | crouch; at speed it is a slide; in the air it tucks your feet up (crouch-jump) |
+| Left mouse or F / right trigger | use the equipped powerup (fire, hook, roll; see `tuning/powerups.cfg`) |
 | R / Y | respawn |
-| M | switch map: flat test map (M1) / planetoids with gravity fields (M2) |
+| M | switch map: flat test map (M1; every powerup is lined up to the right of the spawn) / planetoids with gravity fields (M2) |
 | N | noclip fly camera (N again drops you where you are) |
 | F4 | debug overlay: contacts, ground normal, velocity, gravity |
 | F7, F9, Shift+F9 | save the current run as `replays\last.rep`, instant replay of the current run, play the saved one |
@@ -55,6 +56,8 @@ Levels are made in Blender and exported as glTF binary (`.glb`) into `assets_src
 
 - Meshes are level geometry and collision (custom property `apo_collide = 0` makes one visual only). The material's Base Color is its colour; material property `apo_checker` sets the checker strength.
 - Empties with custom properties are gameplay data: `apo_spawn = 1` (player start, facing the empty's +Y); `apo_gravity` = `point` / `inverted` / `planar` / `line` / `ring` / `box` / `directional` with `apo_radius`, `apo_strength`, `apo_priority`, `apo_blend`, `apo_length` (the empty's scale is the half size of planar, directional and box fields).
+- Meshes with `apo_phase = 1` are phase walls (solid, but the Phase Cloak walks through them; keep them under 2 m thick). Meshes with `apo_water = 1` are water: not solid and they slow you, but with Frost Skates on they are ice you can stand and skate on.
+- Empties with `apo_entity` are gameplay objects (the empty's +Z, Blender's up, is their up): `shard`, `core`, `checkpoint`, `hazard`, `launchpad` (`apo_speed`), `healthup`, `walker`, `flyer`, `anchor` (a grapple point; `apo_radius` is how far off the aim line it still snaps, default 2.5 m) and `powerup` with `apo_power` = `blast` / `grapple` / `skates` / `coil` / `hover` / `phase` / `shell` / `overdrive`. `apo_radius` overrides any trigger radius. Powerup pickups stay in the level, so a player who lost one can come back for it.
 - A cube with `apo_motion = "slide"` (`apo_axis`, `apo_amplitude`, `apo_period`) or `"spin"` (`apo_axis`, `apo_rate`) is a moving platform.
 - `code/tools/blender/make_orbit_level.py` builds the test level "orbit" and shows all of the above: `blender -b --factory-startup --python code/tools/blender/make_orbit_level.py -- assets_src/levels/orbit.glb`
 - `code/tools/blender/make_garden_level.py` builds World 1's first level, "Garden" (`garden.glb`), which the game starts in. M cycles flat -> planetoids -> orbit -> garden.

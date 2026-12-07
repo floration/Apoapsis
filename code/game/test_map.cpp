@@ -14,6 +14,7 @@ static void add_box(TestMap* m, vec3 center, vec3 half, quat rot, vec3 rgb, f32 
     MapBox* b = &m->boxes[m->count++];
     b->mesh = MESH_CUBE;
     b->kin = -1;
+    b->coll_flags = 0;
     b->center = center;
     b->half = half;
     b->rot = rot;
@@ -200,8 +201,32 @@ void test_map_build(TestMap* m, CollWorld* w) {
         }
     }
 
+    // Powerup yard (right of the spawn): every powerup in a row, grapple anchors, a phase-wall vault
+    // with a shard inside, and a thin water sheet that the Frost Skates turn to ice.
+    {
+        for (u32 k = 1; k < POWER_COUNT; ++k) add_entity(m, ENT_POWERUP, V3(26.0f + 4.0f * (f32)k, 0.9f, 10), V3(0, 1, 0), (f32)k);
+        add_entity(m, ENT_ANCHOR, V3(40, 14, 30), V3(0, 1, 0));
+        add_entity(m, ENT_ANCHOR, V3(58, 16, 30), V3(0, 1, 0));
+        add_entity(m, ENT_ANCHOR, V3(76, 14, 30), V3(0, 1, 0));
+        vec3 vault = V3(40, 0, 48), purple = V3(0.55f, 0.3f, 0.85f);
+        add_box(m, vault + V3(0, 1.5f, -2), V3(2.2f, 1.5f, 0.2f), I, purple, 0.2f);
+        add_box(m, vault + V3(0, 1.5f, 2), V3(2.2f, 1.5f, 0.2f), I, purple, 0.2f);
+        add_box(m, vault + V3(-2, 1.5f, 0), V3(0.2f, 1.5f, 1.8f), I, purple, 0.2f);
+        add_box(m, vault + V3(2, 1.5f, 0), V3(0.2f, 1.5f, 1.8f), I, purple, 0.2f);
+        add_box(m, vault + V3(0, 3.1f, 0), V3(2.2f, 0.1f, 2.2f), I, purple, 0.2f);
+        for (u32 i = m->count - 5; i < m->count; ++i) m->boxes[i].coll_flags = COLL_PHASE;
+        add_entity(m, ENT_SHARD, vault + V3(0, 0.9f, 0), V3(0, 1, 0));
+        add_box(m, V3(60, 0.15f, 52), V3(9, 0.15f, 9), I, V3(0.15f, 0.35f, 0.75f), 0.1f);  // under step height: skate onto it
+        m->boxes[m->count - 1].coll_flags = COLL_WATER;
+        add_entity(m, ENT_SHARD, V3(60, 1.2f, 52), V3(0, 1, 0));
+    }
+
     coll_clear(w);
-    for (u32 i = 0; i < m->count; ++i) coll_add_box(w, m->boxes[i].center, m->boxes[i].half, m->boxes[i].rot);
+    for (u32 i = 0; i < m->count; ++i) {
+        w->current_flags = m->boxes[i].coll_flags;
+        coll_add_box(w, m->boxes[i].center, m->boxes[i].half, m->boxes[i].rot);
+    }
+    w->current_flags = 0;
 }
 
 vec4 test_map_color(const MapBox* b, const MoveTuning* m) {
@@ -228,6 +253,7 @@ static void add_planet(TestMap* m, CollWorld* w, vec3 center, f32 radius, vec3 r
     *b = {};
     b->mesh = MESH_SPHERE;
     b->kin = -1;
+    b->coll_flags = 0;
     b->center = center;
     b->half = V3(radius, radius, radius);
     b->rot = quat_identity();
@@ -419,12 +445,14 @@ bool level_build(const u8* pak, u64 size, TestMap* m, CollWorld* w, char* why, u
         if ((u64)sm->first_index + sm->index_count > icount) continue;
         if (m->submesh_count < ARRAY_COUNT(m->submeshes)) m->submeshes[m->submesh_count++] = *sm;
         if (!sm->collide) continue;
+        w->current_flags = sm->flags;
         for (u32 i = 0; i + 2 < sm->index_count; i += 3) {
             u32 a = idx[sm->first_index + i], b = idx[sm->first_index + i + 1], c = idx[sm->first_index + i + 2];
             if (a >= vcount || b >= vcount || c >= vcount) continue;
             coll_add_tri(w, V3(verts[a].pos[0], verts[a].pos[1], verts[a].pos[2]), V3(verts[b].pos[0], verts[b].pos[1], verts[b].pos[2]),
                          V3(verts[c].pos[0], verts[c].pos[1], verts[c].pos[2]));
         }
+        w->current_flags = 0;
     }
     u32 ebytes = 0;
     const PakEntity* ents = (const PakEntity*)pak_find(pak, size, PAK_LEVEL_ENTITIES, &ebytes);

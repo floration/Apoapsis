@@ -77,18 +77,26 @@ static u32 synth_movement(u32 id, f32* out) {
     };
     for (u32 i = 0; i < AUDIO_SOUND_FRAMES; ++i) out[i] = 0.0f;
     u32 len = AUDIO_SOUND_FRAMES;
-    if (id == SOUND_WIND || id == SOUND_SLIDE) {
+    if (id == SOUND_WIND || id == SOUND_SLIDE || id == SOUND_HOVER || id == SOUND_ROLL) {
         // Filtered noise, crossfaded over its last 0.15 s into its start so the 1 s table loops cleanly.
+        // Tones added on top have whole-number frequencies, so they loop too.
         const u32 fade = AUDIO_SAMPLE_RATE * 15 / 100;
         static f32 tmp[AUDIO_SOUND_FRAMES + AUDIO_SAMPLE_RATE];
         f32 lp = 0.0f, lp2 = 0.0f;
         for (u32 i = 0; i < AUDIO_SOUND_FRAMES + fade; ++i) {
             f32 t = (f32)i / sr;
-            f32 k = id == SOUND_WIND ? 0.02f + 0.04f * (0.5f + 0.5f * std::sin(t * 6.2831853f * 2.0f))
-                                     : 0.3f + 0.15f * std::sin(t * 6.2831853f * 7.0f);
+            f32 k = id == SOUND_WIND    ? 0.02f + 0.04f * (0.5f + 0.5f * std::sin(t * 6.2831853f * 2.0f))
+                    : id == SOUND_SLIDE ? 0.3f + 0.15f * std::sin(t * 6.2831853f * 7.0f)
+                    : id == SOUND_HOVER ? 0.45f
+                                        : 0.015f;
             lp += (rnd() - lp) * k;
             lp2 += (lp - lp2) * k;
-            tmp[i] = id == SOUND_WIND ? lp2 : (lp - lp2);  // wind: low rumble, slide: brighter scrape
+            if (id == SOUND_WIND) tmp[i] = lp2;              // low rumble
+            else if (id == SOUND_SLIDE) tmp[i] = lp - lp2;   // brighter scrape
+            else if (id == SOUND_HOVER)                      // jet hiss over a buzzing 90 Hz motor
+                tmp[i] = (lp - lp2) * 0.8f + 0.25f * std::sin(t * 6.2831853f * 90.0f) + 0.1f * std::sin(t * 6.2831853f * 180.0f);
+            else                                             // rolling: deep rumble with a 6 Hz wobble
+                tmp[i] = lp2 * 3.0f * (0.75f + 0.25f * std::sin(t * 6.2831853f * 6.0f)) + 0.15f * std::sin(t * 6.2831853f * 48.0f);
         }
         for (u32 i = 0; i < AUDIO_SOUND_FRAMES; ++i) out[i] = tmp[i];
         for (u32 i = 0; i < fade; ++i) {
@@ -158,7 +166,65 @@ static u32 synth_movement(u32 id, f32* out) {
             phase += 6.2831853f * (180.0f + 900.0f * t) / sr;
             lp += (rnd() - lp) * (0.05f + t * 0.4f);
             out[i] = (std::sin(phase) * 0.4f + lp * 1.5f) * std::exp(-t * 4.0f) * minf(t * 300.0f, 1.0f);
-        }    } else if (id == SOUND_HOP) {
+        }
+    } else if (id == SOUND_FIRE) {
+        // A soft thump and a whoosh that falls away.
+        len = AUDIO_SAMPLE_RATE * 40 / 100;
+        f32 phase = 0.0f, lp = 0.0f;
+        for (u32 i = 0; i < len; ++i) {
+            f32 t = (f32)i / sr;
+            phase += 6.2831853f * (140.0f * std::exp(-t * 12.0f) + 60.0f) / sr;
+            lp += (rnd() - lp) * (0.35f - 0.25f * t / 0.4f);
+            out[i] = (std::sin(phase) * 0.6f * std::exp(-t * 25.0f) + lp * 0.9f * std::exp(-t * 6.0f)) * minf(t * 900.0f, 1.0f);
+        }
+    } else if (id == SOUND_BLAST) {
+        // Low boom: a falling sine under noise that darkens as it decays.
+        len = AUDIO_SAMPLE_RATE * 90 / 100;
+        f32 phase = 0.0f, lp = 0.0f, lp2 = 0.0f;
+        for (u32 i = 0; i < len; ++i) {
+            f32 t = (f32)i / sr;
+            phase += 6.2831853f * (70.0f * std::exp(-t * 4.0f) + 28.0f) / sr;
+            f32 k = 0.5f * std::exp(-t * 5.0f) + 0.02f;
+            lp += (rnd() - lp) * k;
+            lp2 += (lp - lp2) * k;
+            out[i] = (std::sin(phase) * 0.8f + lp2 * 2.5f + lp * 0.4f * std::exp(-t * 20.0f)) * std::exp(-t * 4.5f) * minf(t * 2000.0f, 1.0f);
+        }
+    } else if (id == SOUND_GRAPPLE) {
+        // A rising zip and a metal clack when it bites.
+        len = AUDIO_SAMPLE_RATE * 30 / 100;
+        f32 phase = 0.0f;
+        for (u32 i = 0; i < len; ++i) {
+            f32 t = (f32)i / sr;
+            phase += 6.2831853f * (600.0f + 2400.0f * t / 0.12f) / sr;
+            f32 zip = t < 0.12f ? (std::sin(phase) > 0.0f ? 0.25f : -0.25f) * (0.4f + rnd() * 0.3f) : 0.0f;
+            f32 tc = t - 0.12f;
+            f32 clack = tc > 0.0f ? (std::sin(6.2831853f * 2200.0f * tc) + 0.6f * std::sin(6.2831853f * 3170.0f * tc)) * std::exp(-tc * 40.0f) * 0.5f : 0.0f;
+            out[i] = (zip + clack) * minf(t * 800.0f, 1.0f);
+        }
+    } else if (id == SOUND_POWERUP) {
+        // A quick rising whole-tone run with shimmer.
+        const f32 notes[] = {587.33f, 659.25f, 739.99f, 830.61f, 932.33f, 1174.66f};
+        len = AUDIO_SAMPLE_RATE * 85 / 100;
+        for (u32 n = 0; n < 6; ++n) {
+            u32 start = (u32)(0.06f * (f32)n * sr);
+            for (u32 i = start; i < len; ++i) {
+                f32 t = (f32)(i - start) / sr;
+                f32 env = std::exp(-t * (n == 5 ? 3.5f : 10.0f)) * minf(t * 600.0f, 1.0f);
+                out[i] += (std::sin(6.2831853f * notes[n] * t) + 0.25f * std::sin(6.2831853f * notes[n] * 3.0f * t) +
+                           0.15f * std::sin(6.2831853f * (notes[n] * 2.0f + 6.0f) * t)) * env * 0.3f;
+            }
+        }
+    } else if (id == SOUND_BOUNCE) {
+        // Springy boing: pitch wobbles while it falls.
+        len = AUDIO_SAMPLE_RATE * 35 / 100;
+        f32 phase = 0.0f;
+        for (u32 i = 0; i < len; ++i) {
+            f32 t = (f32)i / sr;
+            f32 f = (180.0f + 240.0f * std::exp(-t * 8.0f)) * (1.0f + 0.12f * std::sin(t * 6.2831853f * 28.0f) * std::exp(-t * 6.0f));
+            phase += 6.2831853f * f / sr;
+            out[i] = (std::sin(phase) * 0.6f + std::sin(phase * 2.0f) * 0.15f) * std::exp(-t * 9.0f) * minf(t * 800.0f, 1.0f);
+        }
+    } else if (id == SOUND_HOP) {
         len = AUDIO_SAMPLE_RATE * 18 / 100;
         for (u32 i = 0; i < len; ++i) {
             f32 t = (f32)i / sr;

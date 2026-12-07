@@ -46,6 +46,8 @@ struct MoveTuning {
     f32 wallrun_time, wallrun_min_speed, wallrun_gravity; // wall-run: max seconds, min speed, gravity scale
     f32 wall_jump_out, wall_jump_up;                      // wall-jump: off the wall, up
     f32 mantle_reach;                                     // mantle: ledge up to this far above the head
+    // Powerups (tuning/powerups.cfg).
+    PowerTuning power;
 };
 
 enum PlayerButton : u32 {
@@ -54,6 +56,7 @@ enum PlayerButton : u32 {
     BTN_RESPAWN = 1u << 2,  // only meaningful in `pressed`
     BTN_SPIN = 1u << 3,
     BTN_POUND = 1u << 4,
+    BTN_FIRE = 1u << 5,     // use the equipped powerup (game/powerups.h)
 };
 
 // One tick of player intent. This is what replays record (24 bytes per tick).
@@ -121,6 +124,7 @@ struct SimWorld {
     f32 spawn_yaw;
     KinSet* kin;               // moving platforms (optional)
     GameplayState* play;       // health, pickups, checkpoints (optional; part of the deterministic sim)
+    u32 coll_skip;             // CollFlag kinds the player passes through this tick (set by sim_step from the powerup)
 };
 
 // Gameplay after the move: pickups, hazards, launch pads (game/entities.cpp).

@@ -8,6 +8,7 @@
 #include "core/core_log.cpp"
 #include "game/entities.cpp"
 #include "game/enemies.cpp"
+#include "game/powerups.cpp"
 #include "game/player_move.cpp"
 #include "game/replay.cpp"
 #include "game/test_map.cpp"
@@ -27,7 +28,7 @@
 #endif
 
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 10u
+#define GAME_STATE_LAYOUT 11u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {
@@ -113,6 +114,13 @@ struct GameState {
     f32 step_dist;
     u32 step_count;
     f32 wind_gain, slide_gain;
+    f32 hover_gain, roll_gain;  // powerup loops
+    struct BlastFx {
+        vec3 pos;
+        f32 radius, age;  // radius 0: unused
+    } blast_fx[4];
+    u32 blast_fx_next;
+    bool fire_held;  // for the right trigger's press edge
 
     GameplayState gameplay;  // health, pickups, checkpoint (part of the deterministic sim)
     char banner[64];         // big centre message (CORE GET!, CHECKPOINT...)
@@ -206,6 +214,7 @@ static void set_fallback_tuning(GameState* s) {
     m.wall_jump_out = 7.0f;
     m.wall_jump_up = 8.0f;
     m.mantle_reach = 0.6f;
+    m.power = power_default_tuning();
 }
 
 static void set_replay_msg(GameState* s, const char* msg) {
@@ -414,6 +423,29 @@ static void on_tuning(GameMemory* memory, const char* file, const char* text, u6
         m->overbounce = clampf(m->overbounce, 1.0f, 2.0f);
         // A recording is only exact with the tuning it started with.
         if (s->mode == MODE_PLAY) start_recording(s);
+    } else if (strcmp(file, "powerups.cfg") == 0) {
+        PowerTuning* t = &s->move.power;
+        const CfgBinding b[] = {
+            {"rocket_speed", &t->rocket_speed}, {"rocket_life", &t->rocket_life}, {"rocket_radius", &t->rocket_radius},
+            {"blast_radius", &t->blast_radius}, {"blast_impulse", &t->blast_impulse}, {"blast_cooldown", &t->blast_cooldown},
+            {"grapple_range", &t->grapple_range}, {"grapple_aim_slack", &t->grapple_aim_slack},
+            {"grapple_min_length", &t->grapple_min_length}, {"grapple_reel_speed", &t->grapple_reel_speed},
+            {"grapple_stiffness", &t->grapple_stiffness},
+            {"skates_friction_scale", &t->skates_friction_scale}, {"skates_slide_friction_scale", &t->skates_slide_friction_scale},
+            {"coil_charge_time", &t->coil_charge_time}, {"coil_charge_boost", &t->coil_charge_boost}, {"coil_hop_bonus", &t->coil_hop_bonus},
+            {"hover_fuel", &t->hover_fuel}, {"hover_accel", &t->hover_accel}, {"hover_max_up", &t->hover_max_up},
+            {"hover_refuel", &t->hover_refuel}, {"hover_air_accel_scale", &t->hover_air_accel_scale}, {"hover_delay", &t->hover_delay},
+            {"phase_time", &t->phase_time},
+            {"roll_friction", &t->roll_friction}, {"roll_accel", &t->roll_accel}, {"roll_wish_speed", &t->roll_wish_speed},
+            {"roll_steer_cap", &t->roll_steer_cap}, {"roll_bounce", &t->roll_bounce}, {"roll_bounce_min", &t->roll_bounce_min},
+            {"overdrive_time", &t->overdrive_time}, {"overdrive_speed_scale", &t->overdrive_speed_scale},
+            {"overdrive_friction_scale", &t->overdrive_friction_scale}, {"overdrive_air_cap_scale", &t->overdrive_air_cap_scale},
+            {"water_drag", &t->water_drag},
+        };
+        apply_tuning(s, file, text, len, b, ARRAY_COUNT(b));
+        t->blast_radius = maxf(t->blast_radius, 0.1f);
+        t->rocket_radius = clampf(t->rocket_radius, 0.02f, 1.0f);
+        if (s->mode == MODE_PLAY) start_recording(s);  // replays carry this tuning (inside MoveTuning)
     } else {
         LOGW("tuning: no handler for %s", file);
     }
@@ -470,6 +502,11 @@ static PlayerCmd build_cmd(GameState* s, const TickInput* in) {
     if (in->key_pressed['R'] || (in->pad.pressed & PAD_Y)) cmd.pressed |= BTN_RESPAWN;
     if (in->key_pressed['E'] || in->key_pressed[0x02] || (in->pad.pressed & PAD_X)) cmd.pressed |= BTN_SPIN;  // E / right mouse
     if (in->key_pressed['Q'] || (in->pad.pressed & PAD_RIGHT_SHOULDER)) cmd.pressed |= BTN_POUND;
+    // Powerup use: left mouse (while captured), F, or the right trigger.
+    bool fire = (in->mouse_captured && in->key_down[0x01]) || in->key_down['F'] || in->pad.right_trigger > 0.5f;
+    if (fire) cmd.buttons |= BTN_FIRE;
+    if (fire && !s->fire_held) cmd.pressed |= BTN_FIRE;
+    s->fire_held = fire;
     return cmd;
 }
 
@@ -693,6 +730,8 @@ static void add_movement_sounds(GameState* s, const FrameInput* in, RenderFrame*
     }
 }
 
+#include "game/powerups_view.cpp"
+
 static void tick(GameMemory* memory, const TickInput* in) {
     GameState* s = get_state(memory);
     f32 dt = in->dt;
@@ -800,6 +839,7 @@ static void tick(GameMemory* memory, const TickInput* in) {
     }
     if (s->mode != MODE_NOCLIP) s->eye = player_eye(&s->player);
     if (s->mode != MODE_NOCLIP) movement_sound_events(s, dt, vup_before, grounded_before, chain_before);
+    if (s->mode != MODE_NOCLIP) power_sound_events(s);
 
     f32 speed = player_tangent_speed(&s->player);
     if (speed > s->max_speed) s->max_speed = speed;
@@ -926,6 +966,8 @@ static void poll_level_reload(GameState* s, f32 frame_dt) {
     g->checkpoint_pos = old_play.checkpoint_pos;
     g->checkpoint_yaw = old_play.checkpoint_yaw;
     g->checkpoint_index = -1;
+    g->power = old_play.power;  // keep the equipped powerup; entity indices changed, so drop the rope
+    g->power.grappling = 0;
     s->player.ground_body = -1;
     s->player.flags &= ~PF_GROUNDED;
     if (s->mode == MODE_PLAY) start_recording(s);
@@ -977,7 +1019,7 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
         d->first_index = sm->first_index;
         d->index_count = sm->index_count;
         d->model = mat4_identity();
-        d->color = V4(sm->color[0], sm->color[1], sm->color[2], sm->color[3] * sc.checker);
+        d->color = power_surface_color(s, sm->flags, V4(sm->color[0], sm->color[1], sm->color[2], sm->color[3] * sc.checker));
     }
     for (u32 i = 0; i < s->map.count && out->mesh_count < RENDER_MAX_MESHES; ++i) {
         const MapBox* b = &s->map.boxes[i];
@@ -988,7 +1030,7 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
             const KinBody* k = &s->map.kin.b[b->kin];
             d->model = mat4_trs(k->pos, k->rot, b->half * 2.0f);
         }
-        vec4 c = test_map_color(b, &s->move);
+        vec4 c = power_surface_color(s, b->coll_flags, test_map_color(b, &s->move));
         c.w *= sc.checker;
         d->color = c;
         if (b->mesh == MESH_SPHERE && sc.atmosphere > 0.0f && out->mesh_count < RENDER_MAX_MESHES) {
@@ -1002,6 +1044,7 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
 
     add_test_sounds(s, a, out);
     add_movement_sounds(s, in, out);
+    if (s->mode != MODE_NOCLIP) power_loop_sounds(s, in, out);
 
     // Gameplay entities (placeholder shapes; the art pass replaces them).
     {
@@ -1093,6 +1136,8 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
             }
         }
     }
+    power_draw(s, in, out, (f32)((f64)s->ticks * (f64)s->tick_dt));
+
     // Debug overlay: contacts and normals of the last tick, ground normal, velocity.
     if (s->overlay) {
         for (u32 i = 0; i < s->dbg.contact_count; ++i) {
@@ -1139,6 +1184,7 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
         vec4 col = g.health <= 1 ? V4(1, 0.4f, 0.35f, 1) : V4(1, 1, 1, 0.95f);
         if (g.invulnerable > 0.0f && std::fmod(g.invulnerable, 0.2f) < 0.1f) col.w = 0.35f;
         e->draw_text(cx - cw * (f32)strlen(text) * 0.5f, in->screen_height - lh * 3.0f, col, text);
+        power_hud(s, in, cx, cw, lh);
         s->banner_time = maxf(s->banner_time - in->frame_dt, 0.0f);
         if (s->banner_time > 0.0f && s->banner[0]) {
             f32 alpha = minf(s->banner_time, 1.0f);
@@ -1159,7 +1205,7 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
     str_format(text, sizeof(text),
                "%s  |  %s  |  %s  |  speed %.2f m/s  max %.2f  vertical %+.2f  |  jumps %u  respawns %u\n"
                "pos %.2f %.2f %.2f  |  %s  |  game.dll load #%u  state %.1f MB  |  tuning %u events, last %s: %s\n"
-               "WASD move  Space/wheel jump  Ctrl/C crouch (slide at speed)  E/RMB spin  Q ground pound  R respawn  N noclip  F4 overlay  "
+               "WASD move  Space/wheel jump  Ctrl/C crouch (slide at speed)  E/RMB spin  Q ground pound  LMB/F/RT powerup  R respawn  N noclip  F4 overlay  "
                "F7 save replay  F9 instant replay  Shift+F9 play saved  M switch map",
                map_name(s->map_id), mode, state_name(&p), speed, s->max_speed, dot(p.vel, p.up), p.jumps, p.respawns, p.pos.x, p.pos.y,
                p.pos.z, rec, s->load_count, (f64)sizeof(GameState) / (1024.0 * 1024.0), s->tuning_events,

@@ -42,7 +42,8 @@ struct PakSubmesh {
     u32 index_count;
     f32 color[4];  // linear base colour; a = checker strength
     u32 collide;   // 0: visual only (the Blender object had apo_collide = 0)
-    u32 pad[3];
+    u32 flags;     // CollFlag bits for its triangles (apo_phase = 1, apo_water = 1)
+    u32 pad[2];
 };
 
 struct PakGravity {

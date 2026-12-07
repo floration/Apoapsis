@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "core/core_math.h"
+#include "game/powerups.h"
 
 // --- generic pool --------------------------------------------------------------------------------
 
@@ -70,6 +71,8 @@ enum EntityType : u32 {
     ENT_HEALTHUP,     // raises max health to 6 and refills it
     ENT_WALKER,       // enemy: patrols the ground around its home, following gravity (game/enemies.cpp)
     ENT_FLYER,        // enemy: hovers near its home and chases you when you come close
+    ENT_POWERUP,      // equips the powerup in value (PowerKind; Blender: apo_power = "blast" ...)
+    ENT_ANCHOR,       // grapple anchor: the Grapple Line snaps to it from radius m off the aim line
     ENT_TYPE_COUNT,
 };
 
@@ -117,12 +120,13 @@ struct GameplayState {
     f32 invulnerable;      // seconds left after a hit
     f32 launch_cooldown;
     u32 events;            // GameplayEvent bits raised this tick (for sound, HUD)
+    PowerState power;      // equipped powerup, rockets, grapple (game/powerups.cpp)
     Pool<Entity, MAX_ENTITIES> entities;
 };
 
 void gameplay_reset(GameplayState* g, const Entity* defs, u32 count, vec3 spawn_pos, f32 spawn_yaw);
 inline const char* entity_type_name(u32 type) {
-    static const char* names[ENT_TYPE_COUNT] = {"shard", "core", "checkpoint", "hazard", "launchpad", "healthup", "walker", "flyer"};
+    static const char* names[ENT_TYPE_COUNT] = {"shard", "core", "checkpoint", "hazard", "launchpad", "healthup", "walker", "flyer", "powerup", "anchor"};
     return type < ENT_TYPE_COUNT ? names[type] : "?";
 }
 
@@ -133,6 +137,6 @@ inline u32 entity_type_from_name(const char* name) {  // ENT_TYPE_COUNT if unkno
 }
 
 inline f32 entity_default_radius(u32 type) {
-    const f32 r[ENT_TYPE_COUNT] = {0.6f, 1.0f, 1.2f, 0.8f, 1.5f, 0.7f, 0.6f, 0.5f};
+    const f32 r[ENT_TYPE_COUNT] = {0.6f, 1.0f, 1.2f, 0.8f, 1.5f, 0.7f, 0.6f, 0.5f, 0.9f, 2.5f};
     return type < ENT_TYPE_COUNT ? r[type] : 1.0f;
 }

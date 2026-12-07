@@ -28,6 +28,8 @@
 #include "core/pak.h"
 #include "physics/gravity.h"
 #include "game/entities.h"
+#include "game/powerups.h"
+#include "physics/collision.h"
 
 static void stdout_sink(LogLevel level, const char* message) {
     printf("%s%s\n", level == LOG_ERROR ? "ERROR " : level == LOG_WARN ? "WARN  " : "", message);
@@ -239,6 +241,10 @@ static void bake_mesh(const Glb* g, const JsonValue* node, const mat4& world, Le
         return;
     }
     u32 collide = (u32)json_number(json_get(extras_of(node), "apo_collide"), json_number(json_get(json_get(mesh, "extras"), "apo_collide"), 1));
+    // Phase walls (the Phase Cloak passes through) and water (solid only for Frost Skates).
+    u32 flags = 0;
+    if (json_number(json_get(extras_of(node), "apo_phase"), 0) != 0) flags |= COLL_PHASE;
+    if (json_number(json_get(extras_of(node), "apo_water"), 0) != 0) flags |= COLL_WATER;
     mat4 inv;
     mat4_inverse(world, &inv);
     mat4 normal_m = mat4_transpose(inv);
@@ -300,6 +306,7 @@ static void bake_mesh(const Glb* g, const JsonValue* node, const mat4& world, Le
         }
         sm->index_count = lv->index_count - sm->first_index;
         sm->collide = collide;
+        sm->flags = flags;
         sm->color[0] = sm->color[1] = sm->color[2] = 0.8f;
         sm->color[3] = 0.6f;
         const JsonValue* mat = json_at(json_get(g->json, "materials"), (u32)json_number(json_get(prim, "material"), -1));
@@ -337,6 +344,15 @@ static void bake_empty(const JsonValue* node, const mat4& world, Level* lv) {
             e->dir[0] = up.x, e->dir[1] = up.y, e->dir[2] = up.z;
             e->radius = (f32)json_number(json_get(ex, "apo_radius"), entity_default_radius(type));
             e->value = (f32)json_number(json_get(ex, "apo_speed"), 20);
+            if (type == ENT_POWERUP) {  // apo_power names the powerup (game/powerups.h)
+                const char* pw = json_string(json_get(ex, "apo_power"), "");
+                u32 kind = power_kind_from_name(pw);
+                if (kind == POWER_NONE) {
+                    LOGW("%s: apo_entity 'powerup' needs apo_power = one of %s (got '%s')", name, power_name_list(), pw);
+                    lv->warnings++;
+                }
+                e->value = (f32)kind;
+            }
         }
     }
     const char* kind = json_string(json_get(ex, "apo_gravity"), nullptr);

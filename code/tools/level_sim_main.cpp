@@ -16,6 +16,7 @@
 #include "core/core_log.cpp"
 #include "game/entities.cpp"
 #include "game/enemies.cpp"
+#include "game/powerups.cpp"
 #include "game/player_move.cpp"
 #include "game/test_map.cpp"
 #include "physics/collision.cpp"
@@ -70,6 +71,7 @@ static MoveTuning tuning() {  // tuning/movement.cfg values
     m.snap_full_speed = 8;
     m.snap_zero_speed = 16;
     m.void_time_s = 1.0f;
+    m.power = power_default_tuning();
     return m;
 }
 

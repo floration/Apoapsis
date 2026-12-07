@@ -377,7 +377,7 @@ void player_tick_world(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m
     MoveCtx c;
     c.w = w;
     c.cand = cand;
-    c.n = coll_gather(w, lo, hi, cand, COLL_MAX_CANDIDATES);
+    c.n = coll_filter(w, cand, coll_gather(w, lo, hi, cand, COLL_MAX_CANDIDATES), world->coll_skip);
     c.r = r;
     c.skin = m->collision_skin;
     c.walk_cos = std::cos(deg_to_rad(m->walkable_slope_deg));
@@ -658,10 +658,25 @@ void player_orient_to_gravity(PlayerState* s, const MoveTuning* m, const Gravity
 void sim_step(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const SimWorld* world, f32 dt,
               PlayerDebug* dbg) {
     if (world->kin) kin_update(world->kin, world->coll, (f32)(s->ticks + 1) * dt, dt);
-    player_tick_world(s, cmd, m, world, dt, dbg);
     GameplayState* g = world->play;
+    // Powerups wrap the movement tick: they may change the command, the tuning it runs with and
+    // which triangle kinds are solid (game/powerups.cpp).
+    SimWorld w = *world;
+    PowerState no_power = {};
+    w.coll_skip = power_coll_skip(g ? &g->power : &no_power);
+    PlayerCmd c = *cmd;
+    MoveTuning eff;
+    const MoveTuning* mt = m;
+    if (g) {
+        power_pre(g, s, &c, m, &eff, dt);
+        mt = &eff;
+    }
+    PlayerDebug local_dbg;
+    if (!dbg) dbg = &local_dbg;
+    player_tick_world(s, &c, mt, &w, dt, dbg);
+    if (g) power_post(g, s, &c, mt, &w, dbg, dt);
     if (g) gameplay_step(g, s, m, dt);
-    if (g) enemies_step(g, s, m, world, dt);
+    if (g) enemies_step(g, s, m, &w, dt);
     bool bad = !std::isfinite(s->pos.x) || !std::isfinite(s->pos.y) || !std::isfinite(s->pos.z) ||
                !std::isfinite(s->vel.x) || !std::isfinite(s->vel.y) || !std::isfinite(s->vel.z);
     bool fell = world->grav ? s->void_time > m->void_time_s : s->pos.y < m->void_height;
@@ -676,7 +691,9 @@ void sim_step(PlayerState* s, const PlayerCmd* cmd, const MoveTuning* m, const S
         f32 yaw = g ? g->checkpoint_yaw : world->spawn_yaw;
         player_spawn(s, at, yaw, m);  // the view resets to the checkpoint's yaw
         player_orient_to_gravity(s, m, world->grav);
+        if (g) g->power.grappling = 0;  // the rope does not follow you back
         if (down) {
+            power_drop(g);
             g->events |= EV_DOWN;
             g->deaths += 1;
             g->health = g->max_health;

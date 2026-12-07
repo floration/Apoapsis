@@ -27,12 +27,20 @@ struct CollTri {
     vec3 n;       // unit normal, (b-a) x (c-a)
     vec3 lo, hi;  // bounds
     i32 body;     // kinematic body index, -1 for static geometry
+    u32 flags;    // CollFlag bits
+};
+
+// Triangle kinds that only some movers treat as solid (game/powerups.h).
+enum CollFlag : u32 {
+    COLL_PHASE = 1u << 0,  // phase wall: the Phase Cloak passes through it
+    COLL_WATER = 1u << 1,  // water surface: solid only when frozen (Frost Skates)
 };
 
 struct CollWorld {
     u32 count;
     u32 dropped;  // triangles that did not fit
     i32 current_body;  // tag for triangles added next (-1 = static); set by coll_clear
+    u32 current_flags; // CollFlag bits for triangles added next; set to 0 by coll_clear
     CollTri tris[COLL_MAX_TRIS];
     // Broadphase (coll_build_bvh): static triangles in a BVH, moving ones listed.
     bool bvh_built;
@@ -42,6 +50,15 @@ struct CollWorld {
     u32 dyn_count;
     u32 dyn_tris[COLL_MAX_DYNAMIC];
 };
+
+// Drops the candidates whose flags intersect `skip`. Returns the new count.
+inline u32 coll_filter(const CollWorld* w, u32* cand, u32 n, u32 skip) {
+    if (!skip) return n;
+    u32 k = 0;
+    for (u32 i = 0; i < n; ++i)
+        if (!(w->tris[cand[i]].flags & skip)) cand[k++] = cand[i];
+    return k;
+}
 
 struct Capsule {
     vec3 p0, p1;  // axis segment (sphere centres)
