@@ -205,7 +205,7 @@ static void progress_tick(GameState* s, f32 dt) {
         if (g->warp_to >= 0 && (u32)g->warp_to < s->level_count) {
             u32 to = (u32)g->warp_to;
             go_to_level(s, to);
-            str_format(s->banner, sizeof(s->banner), "%s", s->level_names[to]);
+            str_format(s->banner, sizeof(s->banner), "%s", level_title(s, to));
             s->banner_time = 2.5f;
             return;
         }
@@ -371,7 +371,7 @@ static void menu_title(GameState* s, Ui* u, const UiInput& ui) {
         const SaveSlot& sl = s->slot_info[i];
         char label[48], note[64];
         str_format(label, sizeof(label), "Slot %u", i + 1);
-        if (sl.used) str_format(note, sizeof(note), "%u Cores  %s  %.0f min", save_total_cores(&sl), sl.level, sl.play_time / 60.0f);
+        if (sl.used) str_format(note, sizeof(note), "%u Cores  %s  %.0f min", save_total_cores(&sl), level_title_of(s, sl.level), sl.play_time / 60.0f);
         else str_format(note, sizeof(note), "new game");
         if (ui_button(u, label, note)) {
             memset(s->slot_info, 0, sizeof(s->slot_info));
@@ -434,7 +434,9 @@ static void menu_pause(GameState* s, Ui* u, const UiInput& ui) {
         s->request_quit = 1;
     }
     char line[96];
-    str_format(line, sizeof(line), "%s  |  %u Cores in slot %d", current_map_name(s), s->gameplay.cores_saved, s->slot_index + 1);
+    str_format(line, sizeof(line), "%s  |  %u Cores in slot %d",
+               s->map_id == MAP_GARDEN ? level_title(s, s->level_index) : current_map_name(s), s->gameplay.cores_saved,
+               s->slot_index + 1);
     ui_label(u, line);
     if (ui_end(u)) close_menu(s);
 }
@@ -478,7 +480,7 @@ static void menu_levels(GameState* s, Ui* u, const UiInput& ui) {
             str_format(with_time, sizeof(with_time), "%s  %s %.2f s", note, medal_name(tr->medal), (f32)tr->best_ticks * tr->tick_s);
             str_format(note, sizeof(note), "%s", with_time);
         }
-        if (ui_button(u, s->level_names[i], note)) {
+        if (ui_button(u, level_title(s, i), note)) {
             go_to_level(s, i);
             close_menu(s);
             return;
@@ -528,7 +530,7 @@ static void menu_settings(GameState* s, Ui* u, const UiInput& ui) {
     changed |= ui_slider(u, "Speed FOV kick", &t->fov_kick, 0.0f, 1.5f, 0.1f, "%.1f");
     changed |= ui_slider(u, "Pad rumble", &t->rumble, 0.0f, 1.0f, 0.1f, "%.1f");
     changed |= ui_toggle(u, "Crosshair", &t->crosshair);
-    changed |= ui_toggle(u, "Debug text", &t->show_debug);
+    changed |= ui_toggle(u, "Debug text and keys (M N F4-F9)", &t->show_debug);
     changed |= ui_toggle(u, "Skip the title screen", &t->skip_title);
     if (ui_button(u, "Key bindings")) {
         s->menu = MENU_BINDS;
@@ -670,8 +672,8 @@ static void warp_hud(GameState* s, const FrameInput* in, f32 cx, f32 cw, f32 lh)
     u32 level = warp_level(best->value), need = warp_cores(best->value);
     char text[128];
     if (level == WARP_NO_LEVEL || level >= s->level_count) str_format(text, sizeof(text), "This dome leads nowhere yet");
-    else if (g.cores_saved >= need) str_format(text, sizeof(text), "%s  -  step in", s->level_names[level]);
-    else str_format(text, sizeof(text), "%s  -  needs %u Cores (you have %u)", s->level_names[level], need, g.cores_saved);
+    else if (g.cores_saved >= need) str_format(text, sizeof(text), "%s  -  step in", level_title(s, level));
+    else str_format(text, sizeof(text), "%s  -  needs %u Cores (you have %u)", level_title(s, level), need, g.cores_saved);
     g_engine->draw_text(cx - cw * (f32)strlen(text) * 0.5f, in->screen_height * 0.5f + lh * 6.0f, V4(0.85f, 1.0f, 0.9f, 0.95f), text);
 }
 
