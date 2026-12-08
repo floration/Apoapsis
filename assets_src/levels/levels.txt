@@ -1,30 +1,43 @@
 # Blender levels in play order (names of assets_src/levels/<name>.glb). The game starts on the
 # first; M steps through them, then the built-in test maps. build.bat copies this file to assets/levels.
-waystation
-garden
-garden2
-garden3
-garden4
-gardenboss
-foundry
-foundry2
-foundry3
-foundry4
-foundryboss
-icering
-icering2
-icering3
-icering4
-iceringboss
-gasmoons
-gasmoons2
-gasmoons3
-gasmoons4
-gasmoonsboss
-fleet
-fleet2
-fleet3
-fleet4
-fleetboss
-finale
-finaleboss
+# After a name, the rest of the line (up to a '#') is the title shown in the menus and on screen.
+waystation      The Waystation
+
+# World 1: the Garden
+garden          Garden
+garden2         Thicket
+garden3         Bloom
+garden4         Canopy
+gardenboss      Strider's Rock
+
+# World 2: the Foundry
+foundry         Furnace Row
+foundry2        Conveyor
+foundry3        Gearworks
+foundry4        Crucible
+foundryboss     Burrower's Shell
+
+# World 3: the Ice Ring
+icering         Halo
+icering2        Floes
+icering3        Icicle
+icering4        Crown
+iceringboss     The Frost Lantern
+
+# World 4: the Gas Giant Moons
+gasmoons        Giant
+gasmoons2       Froth
+gasmoons3       Shepherd
+gasmoons4       Storm
+gasmoonsboss    The Inverter
+
+# World 5: the Derelict Fleet
+fleet           Frigate
+fleet2          Hulk
+fleet3          Reactor
+fleet4          Flagship
+fleetboss       The Admiral
+
+# Finale
+finale          Summit
+finaleboss      Heart of Apoapsis

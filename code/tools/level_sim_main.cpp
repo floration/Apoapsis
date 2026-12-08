@@ -24,6 +24,7 @@
 #include "physics/collision.cpp"
 #include "physics/gravity.cpp"
 #include "platform/win32_files.cpp"
+#include "game/tuning_bindings.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -40,7 +41,9 @@ static void assert_handler(const char* expr, const char* file, int line) {
 static TestMap g_map;
 static CollWorld g_world;
 
-static MoveTuning tuning() {  // tuning/movement.cfg values
+// Fallbacks for a missing tuning file; load_tuning then applies tuning/movement.cfg and
+// tuning/powerups.cfg with the game's own key tables, so the checks run the game's movement.
+static MoveTuning tuning() {
     MoveTuning m = {};
     m.tick_rate_hz = 1000;
     m.run_wish_speed = 8;
@@ -75,6 +78,40 @@ static MoveTuning tuning() {  // tuning/movement.cfg values
     m.void_time_s = 1.0f;
     m.power = power_default_tuning();
     return m;
+}
+
+// Reads tuning/<file> from the working directory, else from the repository the exe was built in
+// (build\<config>\level_sim.exe). Returns false when neither exists.
+static bool read_tuning_file(Arena* arena, const char* file, FileData* out) {
+    wchar_t path[MAX_PATH];
+    wchar_t wfile[64];
+    MultiByteToWideChar(CP_UTF8, 0, file, -1, wfile, 64);
+    wsprintfW(path, L"tuning\\%s", wfile);
+    if (win32_read_file(arena, path, out)) return true;
+    wchar_t exe[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (!n || n >= MAX_PATH) return false;
+    while (n > 0 && exe[n - 1] != L'\\') --n;
+    exe[n] = 0;
+    wsprintfW(path, L"%s..\\..\\tuning\\%s", exe, wfile);
+    return win32_read_file(arena, path, out);
+}
+
+static void load_tuning(Arena* arena, MoveTuning* m) {
+    CfgBinding b[MOVE_TUNING_KEYS > POWER_TUNING_KEYS ? MOVE_TUNING_KEYS : POWER_TUNING_KEYS];
+    const char* files[2] = {"movement.cfg", "powerups.cfg"};
+    for (u32 f = 0; f < 2; ++f) {
+        u64 mark = arena->used;
+        FileData data;
+        if (!read_tuning_file(arena, files[f], &data)) {
+            printf("tuning/%s not found: using built-in values\n", files[f]);
+            continue;
+        }
+        u32 n = f == 0 ? move_tuning_bindings(m, b, MOVE_TUNING_KEYS) : power_tuning_bindings(&m->power, b, POWER_TUNING_KEYS);
+        CfgApplyResult r = cfg_apply((const char*)data.data, data.size, b, n);
+        printf("tuning/%s: %u values%s%s\n", files[f], r.applied, r.first_problem[0] ? ", problem: " : "", r.first_problem);
+        arena->used = mark;
+    }
 }
 
 struct Flight {
@@ -162,6 +199,46 @@ static Tuned tune_pad(const Entity& pad, vec3 aim, u32 targets, f32 want, const 
     return best;
 }
 
+// Whether `p` is inside closed solid geometry: an odd number of crossings along each of three
+// rays (they must all agree, so a ray grazing an edge cannot fool it). Phase walls and water
+// do not count (the player passes through them). `surface` gets the distance to the nearest
+// solid triangle.
+static bool ray_hits_tri(vec3 o, vec3 d, const CollTri* t) {
+    vec3 e1 = t->b - t->a, e2 = t->c - t->a;
+    vec3 pv = cross(d, e2);
+    f32 det = dot(e1, pv);
+    if (absf(det) < 1e-12f) return false;
+    f32 inv = 1.0f / det;
+    vec3 tv = o - t->a;
+    f32 u = dot(tv, pv) * inv;
+    if (u < 0.0f || u > 1.0f) return false;
+    vec3 qv = cross(tv, e1);
+    f32 v = dot(d, qv) * inv;
+    if (v < 0.0f || u + v > 1.0f) return false;
+    return dot(e2, qv) * inv > 0.0f;
+}
+
+static bool point_in_solid(vec3 p, f32* surface) {
+    static const vec3 dirs[3] = {{0.5774f, 0.5774f, 0.5774f}, {-0.7071f, 0.1f, 0.7f}, {0.13f, -0.98f, 0.15f}};
+    u32 odd = 0;
+    f32 nearest = 1e30f;
+    for (u32 i = 0; i < g_world.count; ++i) {
+        const CollTri* t = &g_world.tris[i];
+        if (t->flags & (COLL_PHASE | COLL_WATER)) continue;
+        nearest = minf(nearest, length(p - closest_point_on_triangle(p, t->a, t->b, t->c)));
+    }
+    for (u32 k = 0; k < 3; ++k) {
+        u32 crossings = 0;
+        for (u32 i = 0; i < g_world.count; ++i) {
+            const CollTri* t = &g_world.tris[i];
+            if (!(t->flags & (COLL_PHASE | COLL_WATER)) && ray_hits_tri(p, dirs[k], t)) crossings += 1;
+        }
+        odd += crossings & 1u;
+    }
+    *surface = nearest;
+    return odd == 3;
+}
+
 // Index of the gravity field whose centre is nearest `p`.
 static i32 nearest_field(const GravityWorld* grav, vec3 p) {
     i32 best = -1;
@@ -197,6 +274,7 @@ int main(int argc, char** argv) {
     }
     coll_build_bvh(&g_world);
     MoveTuning m = tuning();
+    load_tuning(&arena, &m);
     const f32 dt = 1.0f / m.tick_rate_hz;
     const GravityWorld* grav = g_map.has_gravity ? &g_map.gravity : nullptr;
     if (grav)
@@ -343,6 +421,31 @@ int main(int argc, char** argv) {
                ok ? "stands" : f.respawned ? "RESPAWNED" : f.landed ? "SETTLES FAR AWAY" : "NEVER STANDS",
                length(f.at - cp.pos));
     }
+    // Pickups and triggers: one buried in solid geometry deeper than the player can reach is
+    // impossible to collect; one in the void is only reachable mid-flight (reported, not a problem).
+    u32 buried = 0, in_void = 0;
+    for (u32 e = 0; e < g_map.entity_count; ++e) {
+        const Entity& en = g_map.entity_defs[e];
+        bool pickup = en.type == ENT_SHARD || en.type == ENT_CORE || en.type == ENT_HEALTHUP || en.type == ENT_POWERUP ||
+                      en.type == ENT_CHECKPOINT || en.type == ENT_WARP || en.type == ENT_GOAL;
+        if (!pickup) continue;
+        f32 surface = 0.0f;
+        bool inside = point_in_solid(en.pos, &surface);
+        f32 reach = m.capsule_radius + en.radius;
+        if (inside && surface > reach) {
+            buried += 1;
+            printf("%s %u at %.1f %.1f %.1f: BURIED %.2f m inside solid geometry (reach %.2f m)\n", entity_type_name(en.type),
+                   e, en.pos.x, en.pos.y, en.pos.z, surface, reach);
+        }
+        if (grav && gravity_at(en.pos, &m, grav).in_void) {
+            in_void += 1;
+            printf("%s %u at %.1f %.1f %.1f: in the void (only reachable in flight)\n", entity_type_name(en.type), e, en.pos.x,
+                   en.pos.y, en.pos.z);
+        }
+    }
+    bad += buried;
+    printf("pickups: %u buried, %u in the void\n", buried, in_void);
+
     for (u32 e = 0; e < g_map.entity_count; ++e) {
         const Entity& pad = g_map.entity_defs[e];
         if (pad.type != ENT_LAUNCHPAD) continue;

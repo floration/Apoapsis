@@ -63,6 +63,12 @@ static void test_save_progress(TestContext* t) {
     static char names[8][LEVEL_NAME_MAX];
     u32 n = level_list_parse("# comment\nwaystation\r\n  garden  # first world\n\nthicket\n", names, 8);
     TEST_CHECK(t, n == 3 && strcmp(names[1], "garden") == 0 && level_list_find(names, n, "thicket") == 2 && level_list_find(names, n, "x") == -1);
+    // Titles after the name: trimmed, cut at '#', and the name when a line has none.
+    static char titles[8][LEVEL_TITLE_MAX];
+    n = level_list_parse("waystation   The Waystation  \r\ngarden2\tThicket # World 1\ngarden3\n", names, 8, titles);
+    TEST_CHECK(t, n == 3 && strcmp(names[0], "waystation") == 0 && strcmp(titles[0], "The Waystation") == 0);
+    TEST_CHECK(t, strcmp(names[1], "garden2") == 0 && strcmp(titles[1], "Thicket") == 0);
+    TEST_CHECK(t, strcmp(names[2], "garden3") == 0 && strcmp(titles[2], "garden3") == 0);
 }
 
 // Warps: shut until the slot has enough Cores; an unknown target reports -1.

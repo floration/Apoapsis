@@ -949,15 +949,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
             g_engine_tuning.tearless = g_engine_tuning.tearless >= 0.5f ? 0.0f : 1.0f;
             pacer_apply_tuning(g_engine_tuning);
             LOGI("present: %s", pacer_mode_name(&g_pacer));
-        }        if (input.frame_pressed[VK_F5]) {
+        }
+        // Debug keys only while the game shows its debug text (settings: "Debug text and keys"), so
+        // a player cannot freeze the game or add 60 ms frames by accident.
+        bool debug_keys = !g_hide_engine_hud;
+        if (!debug_keys && (paused || load_test)) {
+            paused = load_test = false;
+            LOGI("debug keys off: simulation running, load test off");
+        }
+        if (debug_keys && input.frame_pressed[VK_F5]) {
             paused = !paused;
             LOGI("simulation %s at tick %llu", paused ? "paused" : "resumed", (unsigned long long)tick_index);
         }
-        if (input.frame_pressed[VK_F6]) {
+        if (debug_keys && input.frame_pressed[VK_F6]) {
             step_once = true;
             LOGI("single tick step at tick %llu", (unsigned long long)tick_index);
         }
-        if (input.frame_pressed[VK_F8]) {
+        if (debug_keys && input.frame_pressed[VK_F8]) {
             load_test = !load_test;
             LOGI("load test %s", load_test ? "on (+60 ms per frame)" : "off");
         }
@@ -993,7 +1001,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmdline, int) {
             fixed_clock_init(&clock, g_engine_tuning.tick_hz, max_ticks_for(g_engine_tuning));
             clock.total_ticks = total;
             clock.dropped_ticks = dropped;
-        }        u32 ticks = 0;
+        }
+        u32 ticks = 0;
         if (!paused) {
             ticks = fixed_clock_advance(&clock, dt);
         } else if (step_once) {

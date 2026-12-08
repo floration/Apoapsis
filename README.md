@@ -45,6 +45,8 @@ Every build also runs the headless test suite (`apoapsis.exe --test`), and every
 | F2 | present mode |
 | F5, F6 | pause the simulation, step one tick (1 ms) |
 | F8 | load test: adds 60 ms per frame to show the tick loop never spirals |
+M, N, F4, F5-F9 and the boss-arena keys 1-6 are developer keys: they only work while **Debug text and keys** is on in the settings (the default), so a player who turns the debug text off cannot skip levels, noclip or freeze the game by accident. N and F9 still get you out of noclip and a replay.
+
 The simulation runs fixed 1 ms ticks (1000 Hz). `tuning/engine.cfg` sets the rate and how much simulated time one slow frame may catch up (50 ms); both apply live.
 
 ## Latency
@@ -64,9 +66,9 @@ Levels are made in Blender and exported as glTF binary (`.glb`) into `assets_src
 - `code/tools/blender/make_orbit_level.py` builds the test level "orbit" and shows all of the above: `blender -b --factory-startup --python code/tools/blender/make_orbit_level.py -- assets_src/levels/orbit.glb`
 - `code/tools/blender/make_garden_level.py` builds World 1's first level, "Garden" (`garden.glb`), which the game starts in. M cycles flat -> planetoids -> orbit -> garden.
 
-- `build\release\level_sim.exe assets\levels\<name>.pak` flies every launch pad with the game's own movement code and reports where each one lands (or that it respawns, keeps flying, or lands back on the pad). `level_sim.exe <pak> tune <pad entity> <target field>` searches for a robust launch (still lands at +/-2 m/s) whose flight is closest to 2.2 s. Garden's pads are tuned this way (`PAD_TUNING` in `make_garden_level.py`).
+- `build\release\level_sim.exe assets\levels\<name>.pak` flies every launch pad with the game's own movement code (and the values in `tuning\movement.cfg` and `tuning\powerups.cfg`) and reports where each one lands (or that it respawns, keeps flying, or lands back on the pad). It also checks that no pickup, checkpoint, warp or goal is buried in solid geometry out of reach, and lists the ones floating in the void. `level_sim.exe <pak> tune <pad entity> <target field>` searches for a robust launch (still lands at +/-2 m/s) whose flight is closest to 2.2 s. Garden's pads are tuned this way (`PAD_TUNING` in `make_garden_level.py`).
 
-- Levels play in the order of `assets_src/levels/levels.txt` (the game starts on the first; M steps through the list, then the test maps). Current list: the Waystation hub, then World 1: garden (Garden), garden2 (Thicket), garden3 (Bloom), garden4 (Canopy).
+- Levels play in the order of `assets_src/levels/levels.txt` (the game starts on the first; M steps through the list, then the test maps). The rest of a line after the level's name is its title, shown in the level select, the hub doors and the banners (`garden2  Thicket`). Current list: the Waystation hub, then World 1: garden (Garden), garden2 (Thicket), garden3 (Bloom), garden4 (Canopy).
 - New levels use the toolkit `code/tools/blender/apo_level.py` (spheres, box/slab planetoids, log cylinders with line gravity, rings, peanuts, hollow shells with inverted gravity inside, domes, sliders, walls) and are built with `powershell -ExecutionPolicy Bypass -File code\tools\live\build_level.ps1 -Name <name>`: generate, bake, auto-tune every launch pad with level_sim, regenerate, and check (spawn, every pad, every checkpoint). Tuning lives in `code/tools/blender/tuning/`.
 
 ## Live level editing (play_live.bat)

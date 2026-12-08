@@ -24,6 +24,8 @@
 #include "game/save.h"
 #include "game/ui.h"
 #include "game/console.h"
+#include "core/level_list.h"
+#include "game/tuning_bindings.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -36,7 +38,7 @@
 #endif
 
 // Bump when GameState changes layout; a reload with a different layout re-initialises state.
-#define GAME_STATE_LAYOUT 17u
+#define GAME_STATE_LAYOUT 18u
 
 // Virtual-key codes used by the game (from WinUser.h; game.dll does not include windows.h).
 enum : u32 {
@@ -176,7 +178,8 @@ struct GameState {
     f32 banner_time;
 
     // Blender levels in play order, from assets/levels/levels.txt (MAP_GARDEN plays entry level_index).
-    char level_names[48][24];
+    char level_names[48][LEVEL_NAME_MAX];
+    char level_titles[48][LEVEL_TITLE_MAX];  // display titles ("Thicket"), from levels.txt
     u32 level_count;
     u32 level_index;
     char level_file[48];   // "levels/<name>.pak" of the current list entry
@@ -362,30 +365,33 @@ static bool load_level(GameState* s, const char* path) {
 }
 
 // Reads assets/levels/levels.txt: one level name per line (the .pak name without extension), in
-// play order; '#' starts a comment. Falls back to just "garden".
+// play order, optionally followed by its display title; '#' starts a comment. Falls back to just
+// "garden".
 static void load_level_list(GameState* s) {
     s->level_count = 0;
     u64 cap = 0;
     u8* buf = scratch_area(g_memory, &cap);
     u64 size = g_engine->read_asset ? g_engine->read_asset("levels/levels.txt", buf, cap - 1) : 0;
     buf[size] = 0;
-    for (char* c = (char*)buf; *c && s->level_count < ARRAY_COUNT(s->level_names);) {
-        while (*c == ' ' || *c == '\t' || *c == '\r' || *c == '\n') ++c;
-        char* name = c;
-        u32 n = 0;
-        while (*c && *c != '\n' && *c != '\r' && *c != '#' && *c != ' ' && *c != '\t') ++c, ++n;
-        if (n && n < sizeof(s->level_names[0])) {
-            memcpy(s->level_names[s->level_count], name, n);
-            s->level_names[s->level_count][n] = 0;
-            s->level_count += 1;
-        }
-        while (*c && *c != '\n') ++c;
-    }
+    s->level_count = level_list_parse((const char*)buf, s->level_names, ARRAY_COUNT(s->level_names), s->level_titles);
     if (!s->level_count) {
         str_format(s->level_names[0], sizeof(s->level_names[0]), "garden");
+        str_format(s->level_titles[0], sizeof(s->level_titles[0]), "Garden");
         s->level_count = 1;
     }
     if (s->level_index >= s->level_count) s->level_index = 0;
+}
+
+// The display title of list entry `index` (its file name if levels.txt gives none).
+static const char* level_title(const GameState* s, u32 index) {
+    if (index >= s->level_count) return "?";
+    return s->level_titles[index][0] ? s->level_titles[index] : s->level_names[index];
+}
+
+// The title of a level by file name (save slots store names).
+static const char* level_title_of(const GameState* s, const char* name) {
+    i32 i = level_list_find(s->level_names, s->level_count, name);
+    return i >= 0 ? level_title(s, (u32)i) : name;
 }
 
 // Maps that come from Blender (baked .pak files); null for the built-in test maps.
@@ -605,54 +611,9 @@ static void on_tuning(GameMemory* memory, const char* file, const char* text, u6
         settings_camera_cfg_changed(s);  // a hand edit of camera.cfg wins over the saved settings
     } else if (strcmp(file, "movement.cfg") == 0) {
         MoveTuning* m = &s->move;
-        const CfgBinding b[] = {
-            {"tick_rate_hz", &m->tick_rate_hz},
-            {"run_wish_speed", &m->run_wish_speed},
-            {"crouch_wish_speed", &m->crouch_wish_speed},
-            {"ground_accel", &m->ground_accel},
-            {"ground_friction", &m->ground_friction},
-            {"stop_speed", &m->stop_speed},
-            {"air_accel", &m->air_accel},
-            {"air_wish_speed_cap", &m->air_wish_speed_cap},
-            {"default_gravity", &m->default_gravity},
-            {"jump_velocity", &m->jump_velocity},
-            {"jump_buffer_s", &m->jump_buffer_s},
-            {"coyote_time_s", &m->coyote_time_s},
-            {"walkable_slope_deg", &m->walkable_slope_deg},
-            {"step_height", &m->step_height},
-            {"slide_entry_speed", &m->slide_entry_speed},
-            {"slide_friction", &m->slide_friction},
-            {"capsule_height", &m->capsule_height},
-            {"capsule_radius", &m->capsule_radius},
-            {"capsule_crouch_height", &m->capsule_crouch_height},
-            {"body_up_slew_rad_per_s", &m->body_up_slew_rad_per_s},
-            {"slide_exit_speed", &m->slide_exit_speed},
-            {"slide_accel", &m->slide_accel},
-            {"eye_below_top", &m->eye_below_top},
-            {"crouch_view_speed", &m->crouch_view_speed},
-            {"ground_snap_distance", &m->ground_snap_distance},
-            {"overbounce", &m->overbounce},
-            {"collision_skin", &m->collision_skin},
-            {"auto_hop", &m->auto_hop},
-            {"wheel_jump", &m->wheel_jump},
-            {"void_height", &m->void_height},
-            {"snap_full_speed", &m->snap_full_speed},
-            {"snap_zero_speed", &m->snap_zero_speed},
-            {"void_time_s", &m->void_time_s},
-            {"spin_duration", &m->spin_duration},
-            {"spin_cooldown", &m->spin_cooldown},
-            {"spin_boost", &m->spin_boost},
-            {"pound_hang", &m->pound_hang},
-            {"pound_speed", &m->pound_speed},
-            {"pound_bounce", &m->pound_bounce},
-            {"wallrun_time", &m->wallrun_time},
-            {"wallrun_min_speed", &m->wallrun_min_speed},
-            {"wallrun_gravity", &m->wallrun_gravity},
-            {"wall_jump_out", &m->wall_jump_out},
-            {"wall_jump_up", &m->wall_jump_up},
-            {"mantle_reach", &m->mantle_reach},
-        };
-        apply_tuning(s, file, text, len, b, ARRAY_COUNT(b));
+        CfgBinding b[MOVE_TUNING_KEYS];
+        u32 n = move_tuning_bindings(m, b, MOVE_TUNING_KEYS);
+        apply_tuning(s, file, text, len, b, n);
         m->capsule_radius = clampf(m->capsule_radius, 0.05f, 2.0f);
         m->capsule_height = maxf(m->capsule_height, 2.0f * m->capsule_radius);
         m->collision_skin = clampf(m->collision_skin, 0.0001f, 0.05f);
@@ -663,24 +624,9 @@ static void on_tuning(GameMemory* memory, const char* file, const char* text, u6
         if (s->mode == MODE_PLAY) start_recording(s);
     } else if (strcmp(file, "powerups.cfg") == 0) {
         PowerTuning* t = &s->move.power;
-        const CfgBinding b[] = {
-            {"rocket_speed", &t->rocket_speed}, {"rocket_life", &t->rocket_life}, {"rocket_radius", &t->rocket_radius},
-            {"blast_radius", &t->blast_radius}, {"blast_impulse", &t->blast_impulse}, {"blast_cooldown", &t->blast_cooldown},
-            {"grapple_range", &t->grapple_range}, {"grapple_aim_slack", &t->grapple_aim_slack},
-            {"grapple_min_length", &t->grapple_min_length}, {"grapple_reel_speed", &t->grapple_reel_speed},
-            {"grapple_stiffness", &t->grapple_stiffness},
-            {"skates_friction_scale", &t->skates_friction_scale}, {"skates_slide_friction_scale", &t->skates_slide_friction_scale},
-            {"coil_charge_time", &t->coil_charge_time}, {"coil_charge_boost", &t->coil_charge_boost}, {"coil_hop_bonus", &t->coil_hop_bonus},
-            {"hover_fuel", &t->hover_fuel}, {"hover_accel", &t->hover_accel}, {"hover_max_up", &t->hover_max_up},
-            {"hover_refuel", &t->hover_refuel}, {"hover_air_accel_scale", &t->hover_air_accel_scale}, {"hover_delay", &t->hover_delay},
-            {"phase_time", &t->phase_time},
-            {"roll_friction", &t->roll_friction}, {"roll_accel", &t->roll_accel}, {"roll_wish_speed", &t->roll_wish_speed},
-            {"roll_steer_cap", &t->roll_steer_cap}, {"roll_bounce", &t->roll_bounce}, {"roll_bounce_min", &t->roll_bounce_min},
-            {"overdrive_time", &t->overdrive_time}, {"overdrive_speed_scale", &t->overdrive_speed_scale},
-            {"overdrive_friction_scale", &t->overdrive_friction_scale}, {"overdrive_air_cap_scale", &t->overdrive_air_cap_scale},
-            {"water_drag", &t->water_drag},
-        };
-        apply_tuning(s, file, text, len, b, ARRAY_COUNT(b));
+        CfgBinding b[POWER_TUNING_KEYS];
+        u32 n = power_tuning_bindings(t, b, POWER_TUNING_KEYS);
+        apply_tuning(s, file, text, len, b, n);
         t->blast_radius = maxf(t->blast_radius, 0.1f);
         t->rocket_radius = clampf(t->rocket_radius, 0.02f, 1.0f);
         if (s->mode == MODE_PLAY) start_recording(s);  // replays carry this tuning (inside MoveTuning)
@@ -1067,10 +1013,14 @@ static void tick(GameMemory* memory, const TickInput* in_raw) {
     s->eye_prev = s->eye;
     if (menus_tick(s, in)) return;  // a menu is up: it gets the keys, the world stays still
 
-    // Game hotkeys.
-    if (in->key_pressed[KEY_F4]) s->overlay = !s->overlay;
+    // Developer hotkeys: only while the debug text is on (settings: "Debug text and keys"), so a
+    // player cannot skip levels or fly through walls by accident. N and F9 always get you out of
+    // noclip and a replay.
+    bool dev = s->settings.show_debug != 0;
+    if (!dev) s->overlay = false;
+    if (dev && in->key_pressed[KEY_F4]) s->overlay = !s->overlay;
     // Boss arenas: keys 1-6 warp to the checkpoint nearest each boss (restarts the recording).
-    if (s->map_id == MAP_BOSSES && s->mode == MODE_PLAY) {
+    if (dev && s->map_id == MAP_BOSSES && s->mode == MODE_PLAY) {
         for (u32 k = 0; k < 6 && k < s->gameplay.bosses.count; ++k) {
             if (!in->key_pressed['1' + k]) continue;
             const BossState* b = &s->gameplay.bosses.bosses[k];
@@ -1095,7 +1045,7 @@ static void tick(GameMemory* memory, const TickInput* in_raw) {
             LOGI("warped to the %s arena", boss_display_name(b->kind));
         }
     }
-    if (in->key_pressed['M'] && s->mode != MODE_REPLAY) {
+    if (dev && in->key_pressed['M'] && s->mode != MODE_REPLAY) {
         // M: the next level in levels.txt, then the test maps, then back to the first level.
         load_level_list(s);
         if (s->map_id == MAP_GARDEN && s->level_index + 1 < s->level_count) {
@@ -1110,7 +1060,7 @@ static void tick(GameMemory* memory, const TickInput* in_raw) {
         start_recording(s);
         LOGI("switched to %s", current_map_name(s));
     }
-    if (in->key_pressed['N'] && s->mode != MODE_REPLAY) {
+    if (in->key_pressed['N'] && s->mode != MODE_REPLAY && (dev || s->mode == MODE_NOCLIP)) {
         if (s->mode == MODE_NOCLIP) {
             // Drop the player where the fly camera is.
             s->player.pos = s->eye - s->player.up * s->player.eye;
@@ -1126,8 +1076,8 @@ static void tick(GameMemory* memory, const TickInput* in_raw) {
             LOGI("noclip on");
         }
     }
-    if (in->key_pressed[KEY_F7] && s->mode == MODE_PLAY && s->rec_on) save_replay(s);
-    if (in->key_pressed[KEY_F9]) {
+    if (dev && in->key_pressed[KEY_F7] && s->mode == MODE_PLAY && s->rec_on) save_replay(s);
+    if (in->key_pressed[KEY_F9] && (dev || s->mode == MODE_REPLAY)) {
         if (s->mode == MODE_REPLAY) {
             finish_playback(s, true);
         } else if (in->key_down[KEY_SHIFT]) {
@@ -1251,11 +1201,11 @@ static const char* state_name(const PlayerState* p) {
     return c ? "AIR (crouched)" : "AIR";
 }
 
-// Placeholder 3D sounds so the HRTF and Doppler can be heard (M3 audio):
+// A hum on every moving platform, carrying its velocity. On the built-in test maps (M1, M2) also
+// the M3 audio test sounds, so the HRTF and Doppler can be heard (they stay out of real levels):
 //   - a buzzing "comet" orbiting 12 m around a point 28 m ahead of spawn at 40 m/s: stand
 //     outside its orbit and its pitch rises as it comes toward you and drops as it leaves;
-//   - a beeping beacon to the right of spawn, still, for judging direction (turn, flip gravity);
-//   - a hum on every moving platform, carrying its velocity.
+//   - a beeping beacon to the right of spawn, still, for judging direction (turn, flip gravity).
 static void add_emitter(RenderFrame* out, u32 id, u32 sound, vec3 pos, vec3 vel, f32 gain) {
     if (out->emitter_count >= RENDER_MAX_EMITTERS) return;
     SoundEmitter* e = &out->emitters[out->emitter_count++];
@@ -1275,9 +1225,14 @@ static void add_marker(RenderFrame* out, vec3 pos, f32 radius, vec3 color) {
     d->color = V4(color, 0.0f);
 }
 
-static void add_test_sounds(GameState* s, f32 alpha, RenderFrame* out) {
+static void add_level_sounds(GameState* s, f32 alpha, RenderFrame* out) {
     const PlayerState& p = s->player;
     out->listener_vel = s->mode == MODE_NOCLIP ? s->fly_vel : p.vel;
+    for (u32 i = 0; i < s->map.kin.count; ++i) {
+        const KinBody* k = &s->map.kin.b[i];
+        add_emitter(out, 100 + i, SOUND_HUM, k->pos, k->lin_vel, 0.7f);
+    }
+    if (s->map_id != MAP_FLAT && s->map_id != MAP_PLANETS) return;
 
     f64 t = ((f64)s->ticks + (f64)alpha) * (f64)s->tick_dt;
     vec3 fwd = V3(-std::sin(s->map.spawn_yaw), 0, -std::cos(s->map.spawn_yaw));
@@ -1297,11 +1252,6 @@ static void add_test_sounds(GameState* s, f32 alpha, RenderFrame* out) {
     vec3 beacon = s->map.spawn_pos + right * 7.0f + fwd * 3.0f + up * 1.5f;
     add_emitter(out, 2, SOUND_BEACON, beacon, V3(0, 0, 0), 0.8f);
     add_marker(out, beacon, 0.25f, V3(0.3f, 1.0f, 0.5f));
-
-    for (u32 i = 0; i < s->map.kin.count; ++i) {
-        const KinBody* k = &s->map.kin.b[i];
-        add_emitter(out, 100 + i, SOUND_HUM, k->pos, k->lin_vel, 0.7f);
-    }
 }
 
 #include "game/bosses_draw.cpp"
@@ -1432,7 +1382,7 @@ static void frame(GameMemory* memory, const FrameInput* in, RenderFrame* out) {
         }
     }
 
-    add_test_sounds(s, a, out);
+    add_level_sounds(s, a, out);
     add_movement_sounds(s, in, out);
     if (s->mode != MODE_NOCLIP) power_loop_sounds(s, in, out);
 
